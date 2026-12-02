@@ -29,6 +29,10 @@
 #define NS_PER_MS    1000000ull
 #define HEARTBEAT_NS (30ull * 1000000000ull) /* CLAUDE.md: heartbeat within 60 s */
 #define DROP_LOG_NS  (10ull * 1000000000ull) /* at most one drop line per 10 s */
+/* A store connection must survive this long before a loss resets the retry
+ * backoff. Longer than any crash-loop cycle we expect, shorter than the 60 s
+ * heartbeat deadline. */
+#define STORE_HEALTHY_NS (10ull * 1000000000ull)
 
 /* Fixed pollfd slots; the store (when connected) and the clients follow. */
 enum { SLOT_SIG, SLOT_LISTEN, SLOT_FIRST_DYNAMIC };
@@ -41,6 +45,8 @@ struct hub {
     struct hub_queue q;
     struct cs370_backoff backoff;
     uint64_t next_connect_ns;
+    uint64_t store_connected_ns; /* when store_fd was opened; used by store_lost() to
+                                  * decide whether the connection was healthy */
     uint64_t next_heartbeat_ns;
     uint64_t last_drop_log_ns;
     uint64_t logged_dropped;
@@ -129,19 +135,42 @@ static void log_drops(struct hub *h, uint64_t now, int force)
     h->last_drop_log_ns = now;
 }
 
-/* The backoff is not reset here or on connect, only after a record is
- * delivered, so a store that accepts and then dies at once (a crash loop)
- * is retried with growing delays instead of every 0.5 s. */
+/*
+ * The store connection is gone (closed, send/recv error). Closes it and
+ * schedules the next connect attempt.
+ *
+ * Backoff policy: the retry delay doubles on every loss (500 ms, 1 s, 2 s,
+ * 4 s, capped at 8 s, see ipc.h) and is reset to 500 ms ONLY HERE, and only if
+ * this connection stayed up for at least STORE_HEALTHY_NS. Neither a
+ * successful connect() nor a successful send() resets it: a store in a crash
+ * loop accepts the connection and swallows a record into the socket buffer
+ * before dying, so both look healthy for an instant. Resetting on them made
+ * the hub reconnect every 500 ms and flood the log with "store lost" /
+ * "store connected" lines (issue #39). Time-up is the only evidence that
+ * the store is actually working.
+ *
+ * Records still in the queue stay there (bounded at 256, oldest dropped) and
+ * are resent in order after the next successful connect.
+ *
+ * Example: store dies 100 ms after each connect -> retries at 0.5, 1, 2, 4,
+ * 8, 8, 8 s ... Store ran 5 minutes then died -> next retry in 0.5 s.
+ */
 static void store_lost(struct hub *h, const char *why, uint64_t now)
 {
     close_fd(&h->store_fd, "store");
+    if (now - h->store_connected_ns >= STORE_HEALTHY_NS)
+        cs370_backoff_reset(&h->backoff);
     uint32_t d = schedule_connect(h, now);
     fprintf(stderr, "hub store lost: %s, queued=%zu, retry in %" PRIu32 " ms\n",
             why, h->q.len, d);
 }
 
 /* Sends queued records until the queue is empty or the socket is full. A
- * record leaves the queue only after its send succeeded. */
+ * record leaves the queue only after its send succeeded.
+ *
+ * Delivery does not touch the backoff: a send that succeeds only proves the
+ * record reached the kernel socket buffer, not that the store processed it.
+ * See store_lost() for when the backoff is reset. */
 static void flush(struct hub *h, uint64_t now)
 {
     const struct cs370_record *r;
@@ -149,7 +178,6 @@ static void flush(struct hub *h, uint64_t now)
     while (h->store_fd >= 0 && (r = hub_queue_peek(&h->q)) != NULL) {
         if (cs370_send_record(h->store_fd, r) == 0) {
             hub_queue_pop(&h->q);
-            cs370_backoff_reset(&h->backoff); /* the store is really taking records */
             continue;
         }
         if (errno == EINTR)
@@ -179,6 +207,7 @@ static void store_try_connect(struct hub *h, uint64_t now)
         return;
     }
     h->store_fd = fd;
+    h->store_connected_ns = now;
     fprintf(stderr, "hub store connected, queued=%zu\n", h->q.len);
     log_drops(h, now, 1);
     flush(h, now);
