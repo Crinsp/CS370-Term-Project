@@ -455,7 +455,8 @@ out:
 }
 
 /* A store that accepts and dies at once is retried with growing delays,
- * and the backoff resets only once a record is actually delivered. */
+ * and the backoff resets only after a connection stayed up for the healthy
+ * window (10 s), not on a delivered record. */
 static void test_store_crash_loop(void)
 {
     int before = failures;
@@ -483,7 +484,8 @@ static void test_store_crash_loop(void)
     CHECK(log_has("queued=0, retry in 500 ms"));
     CHECK(log_has("queued=0, retry in 1000 ms"));
 
-    /* A healthy connection that delivers a record resets the backoff. */
+    /* A record delivered on a connection that then dies at once does NOT
+     * reset the backoff: the next retry is 4000 ms, not 500 ms. */
     fds[0] = connect_hub();
     fds[2] = accept_timeout(fds[1], 5000);
     CHECK(fds[0] >= 0 && fds[2] >= 0);
@@ -493,7 +495,18 @@ static void test_store_crash_loop(void)
     expect_range(fds[2], 0, 1);
     close(fds[2]);
     fds[2] = -1;
-    /* Without the reset this retry would be 4000 ms. */
+    CHECK(wait_log("queued=0, retry in 4000 ms", 3000));
+    CHECK(log_count("queued=0, retry in 500 ms") == 1);
+
+    /* A connection that stays up past the healthy window resets the backoff
+     * when it is lost. */
+    fds[2] = accept_timeout(fds[1], 6000);
+    CHECK(fds[2] >= 0);
+    if (fds[2] < 0)
+        goto out;
+    sleep_ms(10500);
+    close(fds[2]);
+    fds[2] = -1;
     for (int i = 0; i < 300 && log_count("queued=0, retry in 500 ms") < 2; i++)
         sleep_ms(10);
     CHECK(log_count("queued=0, retry in 500 ms") == 2);
