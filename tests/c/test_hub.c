@@ -5,6 +5,7 @@
  * that case fails. Instead of sleeping and hoping, tests send SIGUSR1 and
  * wait for the heartbeat line to report the state they need.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -656,6 +657,107 @@ out:
     finish_run_dir(before);
 }
 
+/* Counts the hub's open sockets and how many of them lack O_NONBLOCK, by
+ * reading /proc/<pid>/fd and /proc/<pid>/fdinfo (Linux, like the hub). The
+ * fdinfo "flags:" line is octal. Returns the socket count, -1 if /proc cannot
+ * be read. */
+static int count_blocking_sockets(pid_t pid, int *blocking)
+{
+    char dir[64], path[384], target[64], line[128];
+    int sockets = 0;
+    DIR *d;
+    struct dirent *e;
+
+    *blocking = 0;
+    snprintf(dir, sizeof(dir), "/proc/%d/fd", (int)pid);
+    d = opendir(dir);
+    if (!d)
+        return -1;
+    while ((e = readdir(d)) != NULL) {
+        ssize_t n;
+        FILE *f;
+
+        if (e->d_name[0] == '.')
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        n = readlink(path, target, sizeof(target) - 1);
+        if (n < 0)
+            continue;
+        target[n] = '\0';
+        if (strncmp(target, "socket:", 7) != 0)
+            continue;
+        sockets++;
+        snprintf(path, sizeof(path), "/proc/%d/fdinfo/%s", (int)pid, e->d_name);
+        f = fopen(path, "r");
+        if (!f) {
+            closedir(d);
+            return -1;
+        }
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long flags;
+            if (sscanf(line, "flags: %lo", &flags) == 1 && !(flags & O_NONBLOCK))
+                (*blocking)++;
+        }
+        fclose(f);
+    }
+    closedir(d);
+    return sockets;
+}
+
+/* Issue #40: every accepted client fd must be non-blocking, or one spurious
+ * POLLIN would freeze the hub. A connected client that sends nothing must not
+ * stop the heartbeat (SIGUSR1) or SIGTERM, and every socket the hub holds
+ * (listener, store, clients) must have O_NONBLOCK set. */
+static void test_client_nonblocking(void)
+{
+    int before = failures;
+    int fds[4] = {-1, -1, -1, -1}; /* store listener, store conn, client 1, client 2 */
+    struct hub_status s;
+    int blocking = -1;
+    pid_t pid = -1;
+
+    use_run_dir("nonblock");
+    fds[0] = cs370_listen(store_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    pid = start_hub();
+    fds[2] = connect_hub();
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(pid > 0 && fds[1] >= 0 && fds[2] >= 0);
+    if (pid <= 0 || fds[1] < 0 || fds[2] < 0)
+        goto out;
+    fds[3] = connect_hub();
+    CHECK(fds[3] >= 0);
+
+    /* Both clients are idle; the hub must still answer. */
+    s.clients = 0;
+    for (int i = 0; i < 100 && s.clients != 2; i++) {
+        if (hub_status(pid, &s) != 0)
+            break;
+        if (s.clients != 2)
+            sleep_ms(20);
+    }
+    CHECK(s.clients == 2);
+
+    /* listener + store + 2 clients, none of them blocking. */
+    CHECK(count_blocking_sockets(pid, &blocking) >= 4);
+    CHECK(blocking == 0);
+
+    /* The idle second client does not hold up the first one's records. */
+    send_range(fds[2], 0, 1);
+    expect_range(fds[1], 0, 1);
+
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    close_all(fds, 4);
+    finish_run_dir(before);
+}
+
 /* SIGTERM with records queued: still exits 0 and says what it lost. */
 static void test_shutdown_queued(void)
 {
@@ -714,6 +816,7 @@ int main(void)
     test_store_full();
     test_overflow();
     test_client_limit();
+    test_client_nonblocking();
     test_shutdown_queued();
     test_startup_failure();
 

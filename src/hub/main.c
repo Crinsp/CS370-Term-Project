@@ -4,8 +4,27 @@
  * to 256 records while the store is down (docs/DESIGN.md section 1, IPC
  * contract). Per-source liveness and status.json arrive in a later change.
  *
+ * Data flow:
+ *   sensord clients --hub.sock--> validate --> bounded queue --store.sock--> store
+ * Invalid records (bad CRC, unknown source, wrong size) are counted and logged
+ * and never reach the queue. The queue keeps the newest 256 records and drops
+ * the oldest when the store stays away (see queue.h); a record leaves it only
+ * after its send() succeeded.
+ *
+ * Structure: one thread, one poll() loop. The pollfds are, in order: the
+ * signal self-pipe, the listener, the store connection (when up), then every
+ * connected client. The listener, every accepted client and the store
+ * connection are all non-blocking, so no single peer can stall the loop;
+ * a blocked recv() or send() here would stop the heartbeat, the store
+ * reconnect timer and signal handling together.
+ *
  * Signals: SIGTERM/SIGINT stop it; SIGUSR1 prints a heartbeat line now.
  * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock failure.
+ *
+ * File layout (each section only uses what is defined above it):
+ *   1. constants and types   4. status logging        7. poll loop
+ *   2. small utilities       5. store link            8. lifecycle and main()
+ *   3. signals               6. clients
  */
 #define _GNU_SOURCE /* pipe2 */
 #include <errno.h>
@@ -25,6 +44,10 @@
 #include "queue.h"
 #include "record.h"
 
+/* ------------------------------------------------------------------------
+ * 1. Constants and types
+ * ---------------------------------------------------------------------- */
+
 #define MAX_CLIENTS  8
 #define NS_PER_MS    1000000ull
 #define HEARTBEAT_NS (30ull * 1000000000ull) /* CLAUDE.md: heartbeat within 60 s */
@@ -38,28 +61,31 @@
 enum { SLOT_SIG, SLOT_LISTEN, SLOT_FIRST_DYNAMIC };
 #define POLL_MAX (SLOT_FIRST_DYNAMIC + 1 + MAX_CLIENTS)
 
+/* All hub state. Every fd field is -1 when unset, so cleanup can close
+ * whatever exists without tracking how far startup got. */
 struct hub {
-    int lfd;
-    int clients[MAX_CLIENTS];
-    int store_fd;
-    struct hub_queue q;
+    int lfd;                     /* listener on hub.sock (non-blocking) */
+    int clients[MAX_CLIENTS];    /* accepted sensord connections (non-blocking);
+                                  * index is a stable slot, -1 = free */
+    int store_fd;                /* connection to store.sock (non-blocking), or -1 */
+    struct hub_queue q;          /* valid records waiting for the store */
     struct cs370_backoff backoff;
-    uint64_t next_connect_ns;
+    uint64_t next_connect_ns;    /* earliest next store connect attempt (monotonic) */
     uint64_t store_connected_ns; /* when store_fd was opened; used by store_lost() to
                                   * decide whether the connection was healthy */
-    uint64_t next_heartbeat_ns;
-    uint64_t last_drop_log_ns;
-    uint64_t logged_dropped;
-    uint64_t rejected;
+    uint64_t next_heartbeat_ns;  /* when the next periodic heartbeat is due */
+    uint64_t last_drop_log_ns;   /* when the drop total was last logged */
+    uint64_t logged_dropped;     /* the drop total that line reported */
+    uint64_t rejected;           /* invalid records seen since start */
     char hub_path[PATH_MAX];
     char store_path[PATH_MAX];
 };
 
 /* One poll() round: which pollfd is the store and which slot each client
- * pollfd belongs to. */
+ * pollfd belongs to. Rebuilt before every poll() because fds come and go. */
 struct pollset {
     struct pollfd pfd[POLL_MAX];
-    int slot_at[POLL_MAX];
+    int slot_at[POLL_MAX]; /* pfd index -> h->clients[] index (client entries only) */
     int nfds;
     int store_idx; /* -1 when the store is not connected */
     int first_client;
@@ -68,18 +94,9 @@ struct pollset {
 static struct hub hub; /* static: the queue is 8 KiB */
 static int sig_pipe[2] = {-1, -1};
 
-/* Self-pipe: the handler only writes one byte, the poll loop does the rest. */
-static void on_signal(int sig)
-{
-    int e = errno;
-    unsigned char b = (unsigned char)sig;
-
-    /* Nonblocking; if the pipe is full a wakeup is already pending. */
-    if (write(sig_pipe[1], &b, 1) < 0) {
-        /* nothing async-signal-safe left to do */
-    }
-    errno = e;
-}
+/* ------------------------------------------------------------------------
+ * 2. Small utilities
+ * ---------------------------------------------------------------------- */
 
 /* CLOCK_MONOTONIC cannot fail on Linux with a valid pointer, so a failure
  * means something is badly wrong; every timer depends on it, so exit rather
@@ -96,6 +113,9 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* Closes *fd if it is open and sets it to -1, so a second call is harmless.
+ * A failing close() is logged (what names the fd's role); there is nothing
+ * else to do about it. */
 static void close_fd(int *fd, const char *what)
 {
     if (*fd >= 0 && close(*fd) != 0)
@@ -103,6 +123,8 @@ static void close_fd(int *fd, const char *what)
     *fd = -1;
 }
 
+/* Adds O_NONBLOCK to fd. Returns 0, or -1 after logging the fcntl error; the
+ * caller decides whether that is fatal (startup) or just costs one peer. */
 static int set_nonblock(int fd)
 {
     int fl = fcntl(fd, F_GETFL);
@@ -114,16 +136,31 @@ static int set_nonblock(int fd)
     return 0;
 }
 
-/* Returns the delay chosen, in ms. */
-static uint32_t schedule_connect(struct hub *h, uint64_t now)
-{
-    uint32_t d = cs370_backoff_next(&h->backoff);
+/* ------------------------------------------------------------------------
+ * 3. Signals
+ * ---------------------------------------------------------------------- */
 
-    h->next_connect_ns = now + d * NS_PER_MS;
-    return d;
+/* Self-pipe: the handler only writes one byte, the poll loop does the rest. */
+static void on_signal(int sig)
+{
+    int e = errno;
+    unsigned char b = (unsigned char)sig;
+
+    /* Nonblocking; if the pipe is full a wakeup is already pending. */
+    if (write(sig_pipe[1], &b, 1) < 0) {
+        /* nothing async-signal-safe left to do */
+    }
+    errno = e;
 }
 
-/* Logs the drop total, at most once per DROP_LOG_NS unless forced. */
+/* ------------------------------------------------------------------------
+ * 4. Status logging
+ * ---------------------------------------------------------------------- */
+
+/* Logs the drop total, at most once per DROP_LOG_NS unless forced. Does
+ * nothing when the total has not changed since the last line. The first drop
+ * after a quiet period is logged at once; "force" is used on store reconnect
+ * so the final total is always reported. */
 static void log_drops(struct hub *h, uint64_t now, int force)
 {
     if (h->q.dropped == h->logged_dropped)
@@ -133,6 +170,63 @@ static void log_drops(struct hub *h, uint64_t now, int force)
     fprintf(stderr, "hub store drop n=%" PRIu64 "\n", h->q.dropped);
     h->logged_dropped = h->q.dropped;
     h->last_drop_log_ns = now;
+}
+
+/* Prints the liveness line the supervisor and the tests look for (client
+ * count, queue depth, drop and reject totals, store up/down) and schedules
+ * the next periodic one. Runs every HEARTBEAT_NS, at startup, and on SIGUSR1,
+ * which also pushes the next periodic heartbeat back. */
+static void heartbeat(struct hub *h, uint64_t now)
+{
+    int clients = 0;
+
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        clients += h->clients[i] >= 0;
+    fprintf(stderr,
+            "hub alive clients=%d queued=%zu dropped=%" PRIu64 " rejected=%" PRIu64
+            " store=%s\n",
+            clients, h->q.len, h->q.dropped, h->rejected,
+            h->store_fd >= 0 ? "up" : "down");
+    h->next_heartbeat_ns = now + HEARTBEAT_NS;
+}
+
+/* Drains the signal pipe. Returns 1 if a stop signal arrived. SIGUSR1
+ * prints a heartbeat (handy on the Pi, and lets tests read the hub's state
+ * without sleeping). Any other byte is a stop signal (SIGTERM/SIGINT) and is
+ * logged. The read ends on EAGAIN (pipe empty); any other read error is
+ * logged and the loop carries on, since the pipe is only a wakeup channel. */
+static int handle_signals(struct hub *h, uint64_t now)
+{
+    unsigned char sigs[16];
+    ssize_t n;
+    int stop = 0;
+
+    while ((n = read(sig_pipe[0], sigs, sizeof(sigs))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (sigs[i] == SIGUSR1) {
+                heartbeat(h, now);
+            } else {
+                fprintf(stderr, "hub stopping on signal %d\n", sigs[i]);
+                stop = 1;
+            }
+        }
+    }
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        fprintf(stderr, "hub: read signal pipe: %s\n", strerror(errno));
+    return stop;
+}
+
+/* ------------------------------------------------------------------------
+ * 5. Store link: connect, retry with backoff, forward the queue
+ * ---------------------------------------------------------------------- */
+
+/* Arms the retry timer from the backoff. Returns the delay chosen, in ms. */
+static uint32_t schedule_connect(struct hub *h, uint64_t now)
+{
+    uint32_t d = cs370_backoff_next(&h->backoff);
+
+    h->next_connect_ns = now + d * NS_PER_MS;
+    return d;
 }
 
 /*
@@ -170,7 +264,12 @@ static void store_lost(struct hub *h, const char *why, uint64_t now)
  *
  * Delivery does not touch the backoff: a send that succeeds only proves the
  * record reached the kernel socket buffer, not that the store processed it.
- * See store_lost() for when the backoff is reset. */
+ * See store_lost() for when the backoff is reset.
+ *
+ * Error handling: EINTR retries the same record; EAGAIN/EWOULDBLOCK means the
+ * store's socket is full, so it stops and leaves the record queued (the
+ * pollset then asks for POLLOUT); anything else treats the store as lost.
+ * cs370_send_record has already logged unexpected errors. */
 static void flush(struct hub *h, uint64_t now)
 {
     const struct cs370_record *r;
@@ -188,6 +287,12 @@ static void flush(struct hub *h, uint64_t now)
     }
 }
 
+/* One connect attempt to store.sock. On failure it arms the backoff timer
+ * (an absent or refusing store is routine and logged as "unavailable"; other
+ * errors were already logged by cs370_connect). On success it makes the fd
+ * non-blocking (closing it and retrying later if that fails), remembers when
+ * it connected for store_lost()'s health check, reports any pending drop
+ * total, and flushes whatever queued up while the store was away. */
 static void store_try_connect(struct hub *h, uint64_t now)
 {
     int fd = cs370_connect(h->store_path);
@@ -213,7 +318,15 @@ static void store_try_connect(struct hub *h, uint64_t now)
     flush(h, now);
 }
 
-/* The store never sends anything; readable means it closed or errored. */
+/* Handles poll events on the store connection (called only while it is up).
+ * The store never sends anything, so readable means it closed or errored:
+ *   recv == 0            -> store closed: store_lost("closed")
+ *   hard recv error      -> store_lost(strerror)
+ *   a real or oversized
+ *   message (n == 1 or
+ *   EMSGSIZE)            -> unexpected data, logged and ignored
+ *   EAGAIN/EINTR         -> nothing to do
+ * POLLOUT means the store's socket has room again, so queued records resume. */
 static void handle_store(struct hub *h, short revents, uint64_t now)
 {
     if (revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -236,7 +349,13 @@ static void handle_store(struct hub *h, short revents, uint64_t now)
         flush(h, now);
 }
 
-/* Only called for a record cs370_record_valid() rejected. */
+/* ------------------------------------------------------------------------
+ * 6. Clients: accept, receive, validate, enqueue
+ * ---------------------------------------------------------------------- */
+
+/* Why cs370_record_valid() rejected r, for the log line. Only called for a
+ * record cs370_record_valid() rejected; the checks run most-specific first,
+ * and "invalid" covers every other validity rule. */
 static const char *reject_reason(const struct cs370_record *r)
 {
     if (r->crc32 != crc32_of(r, offsetof(struct cs370_record, crc32)))
@@ -246,6 +365,21 @@ static const char *reject_reason(const struct cs370_record *r)
     return "invalid";
 }
 
+/* Reads one message from the client in h->clients[slot] (poll said it is
+ * readable) and handles the outcome:
+ *   a valid record   -> queued, then flushed to the store if it is up; a
+ *                       queue overflow (oldest dropped) is logged via log_drops
+ *   an invalid one   -> counted in h->rejected and logged with its reason
+ *                       (crc, source, invalid); the client stays connected
+ *   wrong size       -> counted and logged as reason=size (EMSGSIZE); the
+ *                       client stays connected
+ *   recv == 0        -> the client closed; its slot is freed
+ *   EINTR, EAGAIN,
+ *   EWOULDBLOCK      -> nothing to read after all; ignored. The client fd is
+ *                       non-blocking (see handle_accept), so a readiness
+ *                       report that recv() cannot satisfy lands here instead
+ *                       of blocking the whole hub.
+ *   any other error  -> logged and the client is closed. */
 static void handle_client(struct hub *h, int slot, uint64_t now)
 {
     struct cs370_record r;
@@ -279,12 +413,26 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
     close_fd(&h->clients[slot], "client");
 }
 
+/* Accepts one pending connection on the listener and gives it a free slot.
+ *   accept failure   -> nothing to do (cs370_accept logged it unless it was
+ *                       EAGAIN/EINTR)
+ *   no free slot     -> the connection is refused (closed) with a log line;
+ *                       the first MAX_CLIENTS keep working
+ *   O_NONBLOCK fails -> the connection is closed and the failure was logged
+ *                       by set_nonblock(); the hub keeps running
+ * The accepted fd must be made non-blocking here: accept4() does not copy
+ * O_NONBLOCK from the listener, and a blocking client fd would let one
+ * spurious POLLIN freeze the whole single-threaded loop (issue #40). */
 static void handle_accept(struct hub *h)
 {
     int fd = cs370_accept(h->lfd);
 
     if (fd < 0)
         return; /* logged by cs370_accept unless EAGAIN/EINTR */
+    if (set_nonblock(fd) != 0) {
+        close_fd(&fd, "client");
+        return;
+    }
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (h->clients[i] < 0) {
             h->clients[i] = fd;
@@ -296,44 +444,15 @@ static void handle_accept(struct hub *h)
     close_fd(&fd, "client");
 }
 
-static void heartbeat(struct hub *h, uint64_t now)
-{
-    int clients = 0;
+/* ------------------------------------------------------------------------
+ * 7. Poll loop
+ * ---------------------------------------------------------------------- */
 
-    for (int i = 0; i < MAX_CLIENTS; i++)
-        clients += h->clients[i] >= 0;
-    fprintf(stderr,
-            "hub alive clients=%d queued=%zu dropped=%" PRIu64 " rejected=%" PRIu64
-            " store=%s\n",
-            clients, h->q.len, h->q.dropped, h->rejected,
-            h->store_fd >= 0 ? "up" : "down");
-    h->next_heartbeat_ns = now + HEARTBEAT_NS;
-}
-
-/* Drains the signal pipe. Returns 1 if a stop signal arrived. SIGUSR1
- * prints a heartbeat (handy on the Pi, and lets tests read the hub's state
- * without sleeping). */
-static int handle_signals(struct hub *h, uint64_t now)
-{
-    unsigned char sigs[16];
-    ssize_t n;
-    int stop = 0;
-
-    while ((n = read(sig_pipe[0], sigs, sizeof(sigs))) > 0) {
-        for (ssize_t i = 0; i < n; i++) {
-            if (sigs[i] == SIGUSR1) {
-                heartbeat(h, now);
-            } else {
-                fprintf(stderr, "hub stopping on signal %d\n", sigs[i]);
-                stop = 1;
-            }
-        }
-    }
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-        fprintf(stderr, "hub: read signal pipe: %s\n", strerror(errno));
-    return stop;
-}
-
+/* Fills ps for the next poll(): signal pipe and listener (always, POLLIN),
+ * the store if connected (POLLIN to notice it closing, plus POLLOUT only
+ * while records are queued, so an idle writable socket does not spin the
+ * loop), then each connected client (POLLIN). Records which pfd index is the
+ * store and which h->clients[] slot each client pfd belongs to. */
 static void build_pollset(const struct hub *h, struct pollset *ps)
 {
     int n = SLOT_FIRST_DYNAMIC;
@@ -358,6 +477,9 @@ static void build_pollset(const struct hub *h, struct pollset *ps)
     ps->nfds = n;
 }
 
+/* How long poll() may sleep, in ms (rounded up so a timer is never early):
+ * until the next heartbeat, or until the next store connect attempt if the
+ * store is down and that comes first. 0 if a timer is already due. */
 static int poll_timeout_ms(const struct hub *h, uint64_t now)
 {
     uint64_t next = h->next_heartbeat_ns;
@@ -370,43 +492,20 @@ static int poll_timeout_ms(const struct hub *h, uint64_t now)
     return ms > INT_MAX ? INT_MAX : (int)ms;
 }
 
-int main(void)
+/* Opens the listener, then serves until a stop signal or a poll failure.
+ * Each round: poll, then in order signals (stop breaks out), store events,
+ * client data, new connections, the store reconnect timer, the heartbeat
+ * timer. Returns 0 after a stop signal (having made a best-effort flush and
+ * logged anything undelivered), 1 on a listener or poll() failure. A poll()
+ * interrupted by a signal (EINTR) simply starts the round again. */
+static int hub_run(struct hub *h)
 {
-    struct hub *h = &hub;
     struct pollset ps;
-    char dir[PATH_MAX];
-    struct sigaction sa;
-    int status = 1;
     uint64_t now;
-
-    h->lfd = -1;
-    h->store_fd = -1;
-    for (int i = 0; i < MAX_CLIENTS; i++)
-        h->clients[i] = -1;
-    hub_queue_init(&h->q);
-    cs370_backoff_reset(&h->backoff);
-
-    if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
-        cs370_sock_path(h->hub_path, sizeof(h->hub_path), dir, CS370_HUB_SOCK) != 0 ||
-        cs370_sock_path(h->store_path, sizeof(h->store_path), dir, CS370_STORE_SOCK) != 0)
-        goto out;
-
-    if (pipe2(sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
-        fprintf(stderr, "hub: pipe2: %s\n", strerror(errno));
-        goto out;
-    }
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGTERM, &sa, NULL) != 0 || sigaction(SIGINT, &sa, NULL) != 0 ||
-        sigaction(SIGUSR1, &sa, NULL) != 0) {
-        fprintf(stderr, "hub: sigaction: %s\n", strerror(errno));
-        goto out;
-    }
 
     h->lfd = cs370_listen(h->hub_path);
     if (h->lfd < 0 || set_nonblock(h->lfd) != 0)
-        goto out;
+        return 1;
 
     fprintf(stderr, "hub start listen=%s store=%s\n", h->hub_path, h->store_path);
     now = now_ns();
@@ -420,7 +519,7 @@ int main(void)
             if (errno == EINTR)
                 continue;
             fprintf(stderr, "hub: poll: %s\n", strerror(errno));
-            goto out;
+            return 1;
         }
         now = now_ns();
 
@@ -442,9 +541,63 @@ int main(void)
     flush(h, now_ns()); /* best effort; the store may be slow or gone */
     if (h->q.len)
         fprintf(stderr, "hub exit with queued=%zu undelivered\n", h->q.len);
-    status = 0;
+    return 0;
+}
 
-out:
+/* ------------------------------------------------------------------------
+ * 8. Lifecycle
+ * ---------------------------------------------------------------------- */
+
+/* Puts h in its start state (every fd -1, empty queue, backoff at its
+ * minimum) and resolves the hub.sock and store.sock paths from the run dir.
+ * Returns 0, or -1 if the run dir is unusable (cs370_run_dir logs why, e.g.
+ * a mode other than 0700). Opens no fds, so shutdown is safe after a failure. */
+static int hub_init(struct hub *h)
+{
+    char dir[PATH_MAX];
+
+    h->lfd = -1;
+    h->store_fd = -1;
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        h->clients[i] = -1;
+    hub_queue_init(&h->q);
+    cs370_backoff_reset(&h->backoff);
+
+    if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
+        cs370_sock_path(h->hub_path, sizeof(h->hub_path), dir, CS370_HUB_SOCK) != 0 ||
+        cs370_sock_path(h->store_path, sizeof(h->store_path), dir, CS370_STORE_SOCK) != 0)
+        return -1;
+    return 0;
+}
+
+/* Creates the (close-on-exec, non-blocking) self-pipe and routes SIGTERM,
+ * SIGINT and SIGUSR1 to on_signal(). Returns 0, or -1 after logging the
+ * failing call. */
+static int install_signals(void)
+{
+    struct sigaction sa;
+
+    if (pipe2(sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        fprintf(stderr, "hub: pipe2: %s\n", strerror(errno));
+        return -1;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGTERM, &sa, NULL) != 0 || sigaction(SIGINT, &sa, NULL) != 0 ||
+        sigaction(SIGUSR1, &sa, NULL) != 0) {
+        fprintf(stderr, "hub: sigaction: %s\n", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Releases everything, in this order: clients, store connection, listener
+ * (and unlinks hub.sock, so a restart does not find a stale socket), signal
+ * pipe. Safe on a partly started hub because unset fds are -1. Logs the exit
+ * status last so a supervisor can see how the hub ended. */
+static void hub_shutdown(struct hub *h, int status)
+{
     for (int i = 0; i < MAX_CLIENTS; i++)
         close_fd(&h->clients[i], "client");
     close_fd(&h->store_fd, "store");
@@ -456,5 +609,19 @@ out:
     close_fd(&sig_pipe[0], "signal pipe");
     close_fd(&sig_pipe[1], "signal pipe");
     fprintf(stderr, "hub exit status=%d\n", status);
+}
+
+/* init -> signals -> serve -> shutdown; cleanup runs on every path. */
+int main(void)
+{
+    struct hub *h = &hub;
+    int status = 1;
+
+    if (hub_init(h) != 0 || install_signals() != 0)
+        goto out;
+    status = hub_run(h);
+
+out:
+    hub_shutdown(h, status);
     return status;
 }
