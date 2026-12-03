@@ -156,6 +156,8 @@ static pid_t start_store_limited(rlim_t fsize_limit)
         int fd = fsize_limit ? p[1] : open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (fd < 0 || dup2(fd, STDERR_FILENO) < 0)
             _exit(127);
+        if (!fsize_limit)
+            close(fd); /* now stderr; the store must not inherit a second copy */
         if (fsize_limit) {
             struct rlimit lim = {fsize_limit, RLIM_INFINITY};
             close(p[0]);
