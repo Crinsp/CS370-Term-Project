@@ -7,6 +7,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -80,6 +81,60 @@ static void remove_file(const char *name)
 
     path_of(p, sizeof(p), name);
     unlink(p);
+}
+
+/* Reads the whole file into a malloc'd buffer (caller frees); *len is its
+ * size, 0 and NULL if it does not exist. */
+static unsigned char *read_whole(const char *name, size_t *len)
+{
+    char p[PATH_MAX];
+    struct stat st;
+    unsigned char *buf;
+    FILE *f;
+
+    path_of(p, sizeof(p), name);
+    if (stat(p, &st) != 0) {
+        *len = 0;
+        return NULL;
+    }
+    buf = malloc((size_t)st.st_size ? (size_t)st.st_size : 1);
+    CHECK(buf != NULL);
+    f = fopen(p, "rb");
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(st.st_size == 0 || fread(buf, 1, (size_t)st.st_size, f) == (size_t)st.st_size);
+        fclose(f);
+    }
+    *len = (size_t)st.st_size;
+    return buf;
+}
+
+static void write_whole(const char *name, const unsigned char *buf, size_t len)
+{
+    char p[PATH_MAX];
+    FILE *f;
+
+    path_of(p, sizeof(p), name);
+    f = fopen(p, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(len == 0 || fwrite(buf, 1, len, f) == len);
+        fclose(f);
+    }
+}
+
+/* Builds <dir>/seg-<id>-0.cs370 with n valid, synced records and closes it. */
+static void build_segment(uint64_t id, uint32_t n, char *name, size_t name_len)
+{
+    struct seglog l;
+
+    CHECK(seglog_open(&l, dir, id, 0, name, name_len) == 0);
+    for (uint32_t i = 0; i < n; i++) {
+        struct cs370_record r = rec(i);
+        CHECK(seglog_append(&l, &r, i) == 0);
+    }
+    CHECK(seglog_sync(&l) == 0);
+    CHECK(seglog_close(&l) == 0);
 }
 
 /* Counter starts at 1, persists, and a corrupt file is refused untouched. */
@@ -246,6 +301,186 @@ static void test_torn_write(void)
     remove_file(name);
 }
 
+/* No previous segment (first boot ever, or the prior boot never created
+ * one) is a no-op, not an error. */
+static void test_recover_no_segment(void)
+{
+    CHECK(seglog_recover(dir, 1) == 0);
+    CHECK(file_size("seg-1-0.cs370") == -1);
+}
+
+/* Truncating a known-good segment at every byte offset never leaves a
+ * corrupt or partial record after recovery: what remains is always header
+ * plus exactly as many whole records as fully fit in the cut, byte-identical
+ * to the original, so every record before the cut survives untouched. */
+static void test_recover_every_offset(void)
+{
+    const uint32_t n = 5;
+    const size_t hdr = sizeof(struct seglog_header), rsz = sizeof(struct cs370_record);
+    char name[64];
+    unsigned char *whole;
+    size_t len;
+
+    build_segment(21, n, name, sizeof(name));
+    whole = read_whole(name, &len);
+    CHECK(whole != NULL && len == hdr + (size_t)n * rsz);
+
+    for (size_t cut = 0; whole && cut <= len; cut++) {
+        unsigned char *got;
+        size_t got_len;
+
+        write_whole(name, whole, cut);
+        CHECK(seglog_recover(dir, 21) == 0);
+        got = read_whole(name, &got_len);
+
+        if (cut < hdr) {
+            /* No reliable header: left exactly as found. */
+            CHECK(got_len == cut);
+        } else {
+            size_t full_records = (cut - hdr) / rsz;
+            CHECK(got_len == hdr + full_records * rsz);
+        }
+        CHECK(got_len <= cut);
+        CHECK(got == NULL || memcmp(got, whole, got_len) == 0);
+        free(got);
+    }
+    free(whole);
+    remove_file(name);
+}
+
+/* CRC-32 detects every single-bit error, so flipping each bit of the tail
+ * record in turn (rather than sampling at random) deterministically proves
+ * recovery always finds and truncates it, leaving the records before it. */
+static void test_recover_bit_flip(void)
+{
+    const uint32_t n = 4;
+    const size_t hdr = sizeof(struct seglog_header), rsz = sizeof(struct cs370_record);
+    char name[64];
+    unsigned char *whole;
+    size_t len, last_off;
+
+    build_segment(22, n, name, sizeof(name));
+    whole = read_whole(name, &len);
+    CHECK(whole != NULL && len == hdr + (size_t)n * rsz);
+    last_off = hdr + (size_t)(n - 1) * rsz;
+
+    for (size_t byte = 0; whole && byte < rsz; byte++) {
+        for (int bit = 0; bit < 8; bit++) {
+            unsigned char *mut = malloc(len);
+            CHECK(mut != NULL);
+            if (!mut)
+                continue;
+            memcpy(mut, whole, len);
+            mut[last_off + byte] ^= (unsigned char)(1u << bit);
+            write_whole(name, mut, len);
+            free(mut);
+
+            CHECK(seglog_recover(dir, 22) == 0);
+            CHECK(file_size(name) == (off_t)(hdr + (size_t)(n - 1) * rsz));
+        }
+    }
+    free(whole);
+    remove_file(name);
+}
+
+/* A corrupt record in the middle truncates everything from there on, even
+ * though the records after it individually still have valid CRCs: recovery
+ * stops at the first bad record, as documented, rather than skipping it and
+ * keeping the good ones that follow. */
+static void test_recover_middle_corruption(void)
+{
+    const uint32_t n = 6, bad_index = 2;
+    const size_t hdr = sizeof(struct seglog_header), rsz = sizeof(struct cs370_record);
+    char name[64];
+    unsigned char *whole, *got;
+    size_t len, bad_off, got_len;
+
+    build_segment(23, n, name, sizeof(name));
+    whole = read_whole(name, &len);
+    CHECK(whole != NULL && len == hdr + (size_t)n * rsz);
+    if (!whole)
+        return;
+
+    bad_off = hdr + (size_t)bad_index * rsz;
+    whole[bad_off] ^= 0xFF; /* only record 2 is touched; 3..5 stay intact */
+    write_whole(name, whole, len);
+
+    CHECK(seglog_recover(dir, 23) == 0);
+    CHECK(file_size(name) == (off_t)(hdr + (size_t)bad_index * rsz));
+    got = read_whole(name, &got_len);
+    CHECK(got_len == hdr + (size_t)bad_index * rsz);
+    CHECK(got == NULL || memcmp(got, whole, got_len) == 0); /* records 0,1 intact */
+    free(got);
+    free(whole);
+    remove_file(name);
+}
+
+/* A header that fails its own magic, version or CRC check is left
+ * completely untouched: with no reliable record boundary to start from,
+ * scanning past it risks cutting good data instead of protecting it. */
+static void test_recover_bad_header(void)
+{
+    struct corruption {
+        size_t off;
+        const char *what;
+    } cases[] = {
+        {0, "magic"},
+        {offsetof(struct seglog_header, version), "version"},
+        {offsetof(struct seglog_header, crc32), "header crc"},
+    };
+    const uint32_t n = 3;
+    char name[64];
+    unsigned char *whole;
+    size_t len;
+
+    build_segment(24, n, name, sizeof(name));
+    whole = read_whole(name, &len);
+    CHECK(whole != NULL);
+    if (!whole)
+        return;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        unsigned char *mut = malloc(len);
+        unsigned char *got;
+        size_t got_len;
+
+        CHECK(mut != NULL);
+        if (!mut)
+            continue;
+        memcpy(mut, whole, len);
+        mut[cases[i].off] ^= 0xFF;
+        write_whole(name, mut, len);
+
+        CHECK(seglog_recover(dir, 24) == 0);
+        got = read_whole(name, &got_len);
+        CHECK(got_len == len);
+        CHECK(got == NULL || memcmp(got, mut, len) == 0); /* left exactly as found */
+        if (got_len != len)
+            fprintf(stderr, "  bad header case: %s\n", cases[i].what);
+        free(got);
+        free(mut);
+    }
+    free(whole);
+    remove_file(name);
+}
+
+/* A syscall failure (here: the segment's path is a directory, so open()
+ * fails EISDIR) returns -1 and leaves whatever is there untouched. */
+static void test_recover_open_failure(void)
+{
+    char name[64], p[PATH_MAX];
+    struct stat st;
+
+    snprintf(name, sizeof(name), "seg-25-0.cs370");
+    path_of(p, sizeof(p), name);
+    CHECK(mkdir(p, 0700) == 0);
+
+    errno = 0;
+    CHECK(seglog_recover(dir, 25) == -1 && errno == EISDIR);
+    CHECK(stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(rmdir(p) == 0);
+}
+
 int main(void)
 {
     if (!mkdtemp(dir)) {
@@ -258,6 +493,12 @@ int main(void)
     test_enospc();
     test_write_error();
     test_torn_write();
+    test_recover_no_segment();
+    test_recover_every_offset();
+    test_recover_bit_flip();
+    test_recover_middle_corruption();
+    test_recover_bad_header();
+    test_recover_open_failure();
 
     if (rmdir(dir) != 0)
         perror("rmdir test dir");

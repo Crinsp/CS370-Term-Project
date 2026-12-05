@@ -268,6 +268,102 @@ fail:
     return -1;
 }
 
+int seglog_recover(const char *dir, uint64_t prev_boot_id)
+{
+    char seg[64], path[PATH_MAX];
+    struct seglog_header h;
+    struct cs370_record r;
+    struct stat st;
+    off_t good, pos;
+    ssize_t n;
+    uint64_t id;
+    int fd = -1, e;
+
+    /* Walk backward from prev_boot_id for the nearest segment that actually
+     * exists: a boot can bump the boot_id counter and then die (ENOSPC,
+     * killed, any other early exit) before ever creating seg-<id>-0.cs370,
+     * which would otherwise leave the real previous segment, further back,
+     * permanently unrepaired. id == 0 means no earlier boot ever created
+     * one either. */
+    for (id = prev_boot_id; id > 0; id--) {
+        snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-0.cs370", id);
+        if (join(path, sizeof(path), dir, seg) != 0)
+            return -1;
+
+        fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd >= 0)
+            break;
+        if (errno != ENOENT) {
+            fprintf(stderr, "store: recover open %s: %s\n", path, strerror(errno));
+            return -1;
+        }
+    }
+    if (id == 0)
+        return 0; /* no previous segment exists at all */
+
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "store: recover fstat %s: %s\n", path, strerror(errno));
+        goto fail;
+    }
+    if (st.st_size < (off_t)sizeof(h)) {
+        fprintf(stderr, "store: recover %s: shorter than its header, leaving as found\n", path);
+        close_quiet(fd, path);
+        return 0;
+    }
+
+    n = pread(fd, &h, sizeof(h), 0);
+    if (n < 0) {
+        fprintf(stderr, "store: recover read header %s: %s\n", path, strerror(errno));
+        goto fail;
+    }
+    if ((size_t)n != sizeof(h) || memcmp(h.magic, SEGLOG_MAGIC, sizeof(h.magic)) != 0 ||
+        h.version != SEGLOG_VERSION ||
+        h.crc32 != crc32_of(&h, offsetof(struct seglog_header, crc32))) {
+        fprintf(stderr, "store: recover %s: bad header, leaving as found\n", path);
+        close_quiet(fd, path);
+        return 0;
+    }
+
+    good = (off_t)sizeof(h);
+    pos = good;
+    while (pos + (off_t)sizeof(r) <= st.st_size) {
+        n = pread(fd, &r, sizeof(r), pos);
+        if (n < 0) {
+            fprintf(stderr, "store: recover read %s at %jd: %s\n", path, (intmax_t)pos,
+                    strerror(errno));
+            goto fail;
+        }
+        if ((size_t)n != sizeof(r) || r.crc32 != crc32_of(&r, offsetof(struct cs370_record, crc32)))
+            break;
+        pos += (off_t)sizeof(r);
+        good = pos;
+    }
+
+    if (good < st.st_size) {
+        if (ftruncate(fd, good) != 0) {
+            fprintf(stderr, "store: recover ftruncate %s to %jd: %s\n", path, (intmax_t)good,
+                    strerror(errno));
+            goto fail;
+        }
+        if (fdatasync(fd) != 0) {
+            fprintf(stderr, "store: recover fdatasync %s: %s\n", path, strerror(errno));
+            goto fail;
+        }
+        fprintf(stderr, "store recover truncated %jd\n", (intmax_t)(st.st_size - good));
+    }
+    if (close(fd) != 0) {
+        fprintf(stderr, "store: recover close %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    return 0;
+
+fail:
+    e = errno;
+    close_quiet(fd, path);
+    errno = e;
+    return -1;
+}
+
 int seglog_attach(struct seglog *l, int fd)
 {
     struct stat st;

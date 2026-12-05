@@ -12,8 +12,9 @@
  *
  * Layout: <data_dir>/seg-<boot_id>-<index>.cs370 is a 32-byte header followed
  * by 32-byte records. Every store start takes a fresh boot_id from the
- * persisted counter <data_dir>/boot_id and opens index 0. (Rotation at
- * 8 MiB, startup recovery and retention arrive in later changes.)
+ * persisted counter <data_dir>/boot_id and opens index 0, after
+ * seglog_recover() repairs the previous boot's segment if a power cut tore
+ * it. (Rotation at 8 MiB and retention arrive in later changes.)
  *
  * Durability: records are written one write() each and made durable with
  * fdatasync() every SEGLOG_SYNC_EVERY records or SEGLOG_SYNC_NS after the
@@ -83,6 +84,27 @@ int seglog_next_boot_id(const char *dir, uint64_t *out);
  * file name is written into name (may be NULL). */
 int seglog_open(struct seglog *l, const char *dir, uint64_t boot_id, uint64_t wall_s,
                 char *name, size_t name_len);
+
+/* Repairs a torn tail from a power cut (docs/DESIGN.md section 4): walks
+ * backward from <dir>/seg-<prev_boot_id>-0.cs370 for the nearest segment
+ * that actually exists (a boot can bump the boot_id counter and then die
+ * before ever creating its segment, which would otherwise leave the real
+ * previous segment, further back, permanently unrepaired), verifies the
+ * length and CRC of each record in it after the header, and truncates
+ * (with an fdatasync) at the first one that is short or fails its CRC.
+ * Logs "store recover truncated <bytes>" only when it cuts anything.
+ *
+ * A no-op, not an error, if no such segment exists at all: this is the
+ * first boot ever, or no boot back to boot_id 1 ever got as far as
+ * creating one. A header that fails its own magic/version/CRC check is
+ * left untouched and logged instead of scanned: with no reliable record
+ * boundary to start from, truncating would risk cutting good data (and,
+ * unlike a missing file, this does not continue the backward search; the
+ * segment that exists but cannot be trusted is not the same as one that
+ * was never created). Returns -1 only when a syscall
+ * (open/fstat/read/ftruncate/fdatasync) fails outright, with the file left
+ * as found; the caller treats this as advisory, not fatal. */
+int seglog_recover(const char *dir, uint64_t prev_boot_id);
 
 /* Takes ownership of fd, an fd opened O_WRONLY|O_APPEND whose current size
  * is a whole number of records past the header. seglog_open() uses it;

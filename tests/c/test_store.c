@@ -549,6 +549,148 @@ static void test_startup_failure(void)
     finish_case(before);
 }
 
+/* A torn tail left by a crash (simulated here by truncating the clean
+ * segment mid-record, as a power cut would leave it) is repaired on the
+ * next start through the real startup path: the old segment is cut back to
+ * its last whole, CRC-valid record, and the new boot's own segment is
+ * unaffected. */
+static void test_recover_on_restart(void)
+{
+    int before = failures;
+    pid_t pid;
+    int fd;
+    char p[PATH_MAX];
+
+    use_case_dir("recover");
+    pid = start_store();
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 5);
+        CHECK(wait_counts(pid, 5, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+    expect_segment("seg-1-0.cs370", 1, 0, 5);
+
+    snprintf(p, sizeof(p), "%s/seg-1-0.cs370", data_dir);
+    CHECK(truncate(p, HDR + 4 * REC + 10) == 0); /* chop the 5th record's tail */
+
+    pid = start_store();
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 50, 52);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("store recover truncated"));
+    expect_segment("seg-1-0.cs370", 1, 0, 4);   /* the torn 5th record is gone */
+    expect_segment("seg-2-0.cs370", 2, 50, 52); /* the new boot is unaffected */
+    finish_case(before);
+}
+
+/* The very first boot (boot_id becomes 1) never calls recovery at all: a
+ * stray seg-0-0.cs370 placed in the data dir beforehand (as if a boot 0 had
+ * existed) is left completely alone, proving the boot_id > 1 guard in
+ * store_open_log(), not just that there happens to be nothing to recover. */
+static void test_recover_first_boot_skipped(void)
+{
+    int before = failures;
+    struct seglog_header h;
+    unsigned char buf[(size_t)HDR + 10];
+    char p[PATH_MAX];
+    pid_t pid;
+    FILE *f;
+    int fd;
+
+    use_case_dir("recover-first");
+    CHECK(mkdir(data_dir, 0700) == 0);
+
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, SEGLOG_MAGIC, sizeof(h.magic));
+    h.version = SEGLOG_VERSION;
+    h.crc32 = crc32_of(&h, offsetof(struct seglog_header, crc32));
+    memcpy(buf, &h, sizeof(h));
+    memset(buf + sizeof(h), 0xAA, sizeof(buf) - sizeof(h)); /* a torn tail */
+
+    snprintf(p, sizeof(p), "%s/seg-0-0.cs370", data_dir);
+    f = fopen(p, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(fwrite(buf, 1, sizeof(buf), f) == sizeof(buf));
+        fclose(f);
+    }
+
+    pid = start_store();
+    fd = connect_store(); /* waits for store.sock, so SIGTERM below is not racing execve */
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    CHECK(stop_store(pid) == 0);
+
+    /* Not "recover": the data dir path itself is ".../recover-first/data". */
+    CHECK(!log_has("store recover") && !log_has("store: recover"));
+    CHECK(seg_size("seg-0-0.cs370") == (off_t)sizeof(buf)); /* untouched */
+    expect_segment("seg-1-0.cs370", 1, 0, 0);
+    finish_case(before);
+}
+
+/* A gap in the boot_id sequence (the next boot bumped the counter but never
+ * created its segment, e.g. it hit ENOSPC right there or was killed first)
+ * must not strand the real previous segment, two boots back: recovery
+ * walks backward past the missing one to find and repair it. */
+static void test_recover_boot_id_gap(void)
+{
+    int before = failures;
+    off_t torn;
+    char p[PATH_MAX];
+    pid_t pid;
+    int fd;
+    FILE *f;
+
+    use_case_dir("recover-gap");
+    pid = start_store(); /* boot 1 */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 5);
+        CHECK(wait_counts(pid, 5, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+    expect_segment("seg-1-0.cs370", 1, 0, 5);
+
+    snprintf(p, sizeof(p), "%s/seg-1-0.cs370", data_dir);
+    torn = HDR + 4 * REC + 10;
+    CHECK(truncate(p, torn) == 0); /* boot 1's own torn tail */
+
+    snprintf(p, sizeof(p), "%s/boot_id", data_dir);
+    f = fopen(p, "w"); /* boot 2: counter bumped, segment never created */
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(fputs("2\n", f) >= 0);
+        fclose(f);
+    }
+
+    pid = start_store(); /* boot 3: boot 2 left nothing, so recovery steps back to boot 1 */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 30, 32);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("store recover truncated"));
+    expect_segment("seg-1-0.cs370", 1, 0, 4); /* the gap didn't strand it: repaired */
+    expect_segment("seg-3-0.cs370", 3, 30, 32);
+    finish_case(before);
+}
+
 int main(void)
 {
     if (!mkdtemp(base)) {
@@ -563,6 +705,9 @@ int main(void)
     test_sync_timer();
     test_write_failure_keeps_running();
     test_startup_failure();
+    test_recover_on_restart();
+    test_recover_first_boot_skipped();
+    test_recover_boot_id_gap();
 
     if (rmdir(base) != 0)
         perror("rmdir test dir");
