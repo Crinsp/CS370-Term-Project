@@ -276,19 +276,31 @@ int seglog_recover(const char *dir, uint64_t prev_boot_id)
     struct stat st;
     off_t good, pos;
     ssize_t n;
+    uint64_t id;
     int fd = -1, e;
 
-    snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-0.cs370", prev_boot_id);
-    if (join(path, sizeof(path), dir, seg) != 0)
-        return -1;
+    /* Walk backward from prev_boot_id for the nearest segment that actually
+     * exists: a boot can bump the boot_id counter and then die (ENOSPC,
+     * killed, any other early exit) before ever creating seg-<id>-0.cs370,
+     * which would otherwise leave the real previous segment, further back,
+     * permanently unrepaired. id == 0 means no earlier boot ever created
+     * one either. */
+    for (id = prev_boot_id; id > 0; id--) {
+        snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-0.cs370", id);
+        if (join(path, sizeof(path), dir, seg) != 0)
+            return -1;
 
-    fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT)
-            return 0; /* no previous segment: first boot, or it never got created */
-        fprintf(stderr, "store: recover open %s: %s\n", path, strerror(errno));
-        return -1;
+        fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd >= 0)
+            break;
+        if (errno != ENOENT) {
+            fprintf(stderr, "store: recover open %s: %s\n", path, strerror(errno));
+            return -1;
+        }
     }
+    if (id == 0)
+        return 0; /* no previous segment exists at all */
+
     if (fstat(fd, &st) != 0) {
         fprintf(stderr, "store: recover fstat %s: %s\n", path, strerror(errno));
         goto fail;

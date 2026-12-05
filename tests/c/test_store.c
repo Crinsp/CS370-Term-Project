@@ -640,10 +640,8 @@ static void test_recover_first_boot_skipped(void)
 
 /* A gap in the boot_id sequence (the next boot bumped the counter but never
  * created its segment, e.g. it hit ENOSPC right there or was killed first)
- * means the real previous segment, two boots back, is never revisited:
- * recovery only ever looks at boot_id - 1. This documents a known,
- * accepted limitation (DESIGN.md section 4 scopes recovery to "the previous
- * boot's last" segment, singular) rather than a regression to fix here. */
+ * must not strand the real previous segment, two boots back: recovery
+ * walks backward past the missing one to find and repair it. */
 static void test_recover_boot_id_gap(void)
 {
     int before = failures;
@@ -677,7 +675,7 @@ static void test_recover_boot_id_gap(void)
         fclose(f);
     }
 
-    pid = start_store(); /* boot 3: recovers boot 2 (nothing there) */
+    pid = start_store(); /* boot 3: boot 2 left nothing, so recovery steps back to boot 1 */
     fd = connect_store();
     CHECK(pid > 0 && fd >= 0);
     if (fd >= 0) {
@@ -687,8 +685,8 @@ static void test_recover_boot_id_gap(void)
     }
     CHECK(stop_store(pid) == 0);
 
-    CHECK(!log_has("store recover truncated"));
-    CHECK(seg_size("seg-1-0.cs370") == torn); /* still torn: never revisited */
+    CHECK(log_has("store recover truncated"));
+    expect_segment("seg-1-0.cs370", 1, 0, 4); /* the gap didn't strand it: repaired */
     expect_segment("seg-3-0.cs370", 3, 30, 32);
     finish_case(before);
 }
