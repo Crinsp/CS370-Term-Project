@@ -1,8 +1,9 @@
 /*
  * store: accepts the hub's connection on $CS370_RUN_DIR/store.sock, validates
  * every record and appends the valid ones to the current segment in
- * $CS370_DATA_DIR (docs/DESIGN.md section 4). Recovery, rotation and
- * retention arrive in later changes.
+ * $CS370_DATA_DIR (docs/DESIGN.md section 4). On start it also repairs the
+ * previous boot's segment if a power cut tore it (seglog_recover()).
+ * Rotation and retention arrive in later changes.
  *
  * Data flow:
  *   hub --store.sock--> validate --> seglog (write, fdatasync batch) --> segment
@@ -400,9 +401,10 @@ static int store_init(struct store *s)
     return 0;
 }
 
-/* Takes a fresh boot_id and opens its segment. Disk full is not fatal: the
- * log is left in state FULL and the store runs without appending. Returns -1
- * only for other failures. */
+/* Takes a fresh boot_id, repairs the previous boot's segment if needed, and
+ * opens the new one. Disk full is not fatal: the log is left in state FULL
+ * and the store runs without appending. Returns -1 only for other failures.
+ */
 static int store_open_log(struct store *s)
 {
     if (seglog_next_boot_id(s->data_dir, &s->boot_id) != 0) {
@@ -414,6 +416,10 @@ static int store_open_log(struct store *s)
         fprintf(stderr, "store ENOSPC: boot_id update failed, appends stopped\n");
         return 0;
     }
+    /* Best effort: a stale segment left by a crashed prior boot must never
+     * keep this one from starting. seglog_recover() logs its own failures. */
+    if (s->boot_id > 1)
+        seglog_recover(s->data_dir, s->boot_id - 1);
     if (seglog_open(&s->log, s->data_dir, s->boot_id, wall_s(), s->seg_name,
                     sizeof(s->seg_name)) != 0) {
         s->seg_name[0] = '\0';
