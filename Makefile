@@ -8,7 +8,8 @@ COMMON  := src/common/crc32.c src/common/ipc.c
 HEADERS := $(wildcard src/common/*.h)
 BINS    := $(BUILD)/sensord $(BUILD)/hub $(BUILD)/store $(BUILD)/supervisor
 TESTS   := $(BUILD)/test_crc32 $(BUILD)/test_record $(BUILD)/test_ipc \
-           $(BUILD)/test_hub_queue $(BUILD)/test_hub
+           $(BUILD)/test_hub_queue $(BUILD)/test_hub $(BUILD)/test_seglog \
+           $(BUILD)/test_store
 
 .PHONY: all test asan clean
 
@@ -21,6 +22,12 @@ $(BUILD)/test_hub_queue: CFLAGS += -Isrc/hub
 # test_hub runs the real hub binary.
 $(BUILD)/test_hub: $(BUILD)/hub
 $(BUILD)/test_hub: CFLAGS += -DHUB_BIN='"$(BUILD)/hub"'
+$(BUILD)/store: src/store/seglog.c src/store/seglog.h
+$(BUILD)/test_seglog: src/store/seglog.c src/store/seglog.h
+$(BUILD)/test_seglog: CFLAGS += -Isrc/store
+# test_store runs the real store binary.
+$(BUILD)/test_store: src/store/seglog.h $(BUILD)/store
+$(BUILD)/test_store: CFLAGS += -Isrc/store -DSTORE_BIN='"$(BUILD)/store"'
 
 $(BUILD)/%: src/%/main.c $(COMMON) $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)

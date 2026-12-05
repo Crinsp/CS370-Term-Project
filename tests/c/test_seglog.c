@@ -1,0 +1,267 @@
+/*
+ * Unit tests for the store's segment log: boot_id counter, segment header,
+ * the 13-record / 5 s fdatasync batch, and the stop-for-good failure policy.
+ * Disk full is simulated with /dev/full (every write fails ENOSPC) and a
+ * write torn mid-record with RLIMIT_FSIZE (the kernel writes up to the limit,
+ * then the rest fails EFBIG).
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "record.h"
+#include "seglog.h"
+
+static int failures;
+
+#define CHECK(cond)                                                   \
+    do {                                                              \
+        if (!(cond)) {                                                \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            failures++;                                               \
+        }                                                             \
+    } while (0)
+
+#define SEC 1000000000ull
+
+static char dir[] = "/tmp/cs370-test-seglog-XXXXXX";
+
+static struct cs370_record rec(uint32_t seq)
+{
+    struct cs370_record r;
+    memset(&r, 0, sizeof(r));
+    r.mono_ns = 1000000000ull + seq;
+    r.seq = seq;
+    r.lux = (float)seq;
+    r.source = CS370_SOURCE_LIGHT;
+    r.flags = CS370_FLAG_FAKE;
+    cs370_record_seal(&r);
+    return r;
+}
+
+static void path_of(char *buf, size_t len, const char *name)
+{
+    snprintf(buf, len, "%s/%s", dir, name);
+}
+
+static off_t file_size(const char *name)
+{
+    char p[PATH_MAX];
+    struct stat st;
+
+    path_of(p, sizeof(p), name);
+    return stat(p, &st) == 0 ? st.st_size : -1;
+}
+
+static void write_file(const char *name, const char *body)
+{
+    char p[PATH_MAX];
+    FILE *f;
+
+    path_of(p, sizeof(p), name);
+    f = fopen(p, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs(body, f);
+        fclose(f);
+    }
+}
+
+static void remove_file(const char *name)
+{
+    char p[PATH_MAX];
+
+    path_of(p, sizeof(p), name);
+    unlink(p);
+}
+
+/* Counter starts at 1, persists, and a corrupt file is refused untouched. */
+static void test_boot_id(void)
+{
+    uint64_t id = 0;
+    char p[PATH_MAX], buf[32] = {0};
+    FILE *f;
+
+    CHECK(seglog_next_boot_id(dir, &id) == 0 && id == 1);
+    CHECK(seglog_next_boot_id(dir, &id) == 0 && id == 2);
+    path_of(p, sizeof(p), "boot_id");
+    f = fopen(p, "r");
+    CHECK(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "2\n") == 0);
+    if (f)
+        fclose(f);
+    CHECK(file_size("boot_id.tmp") == -1);
+
+    write_file("boot_id", "41\n");
+    CHECK(seglog_next_boot_id(dir, &id) == 0 && id == 42);
+
+    const char *bad[] = {"", "x", "-1\n", "12abc", "7\n\n",
+                         "18446744073709551615\n" /* +1 would wrap */};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        write_file("boot_id", bad[i]);
+        id = 99;
+        errno = 0;
+        CHECK(seglog_next_boot_id(dir, &id) == -1 && errno == EINVAL && id == 99);
+    }
+    remove_file("boot_id");
+}
+
+/* Header contents, batch sync by count and by age, read back on close. */
+static void test_append_and_sync(void)
+{
+    struct seglog l;
+    struct seglog_header h;
+    struct cs370_record got;
+    char name[64], p[PATH_MAX];
+    uint64_t t0 = 100 * SEC;
+
+    CHECK(seglog_open(&l, dir, 7, 1761600000u, name, sizeof(name)) == 0);
+    CHECK(strcmp(name, "seg-7-0.cs370") == 0);
+    CHECK(l.size == (off_t)sizeof(h) && l.state == SEGLOG_OK);
+    CHECK(seglog_sync_deadline(&l) == UINT64_MAX);
+
+    /* 12 records stay pending; the 13th triggers the fdatasync. */
+    for (uint32_t i = 0; i < SEGLOG_SYNC_EVERY - 1; i++) {
+        struct cs370_record r = rec(i);
+        CHECK(seglog_append(&l, &r, t0 + i) == 0);
+    }
+    CHECK(l.unsynced == SEGLOG_SYNC_EVERY - 1);
+    CHECK(seglog_sync_deadline(&l) == t0 + SEGLOG_SYNC_NS); /* from the oldest */
+    struct cs370_record r13 = rec(SEGLOG_SYNC_EVERY - 1);
+    CHECK(seglog_append(&l, &r13, t0 + 20) == 0);
+    CHECK(l.unsynced == 0);
+    CHECK(!seglog_sync_due(&l, t0 + 60 * SEC));
+
+    /* One more is due exactly 5 s after it was written. */
+    struct cs370_record r14 = rec(SEGLOG_SYNC_EVERY);
+    CHECK(seglog_append(&l, &r14, t0 + 30 * SEC) == 0);
+    CHECK(!seglog_sync_due(&l, t0 + 30 * SEC + SEGLOG_SYNC_NS - 1));
+    CHECK(seglog_sync_due(&l, t0 + 30 * SEC + SEGLOG_SYNC_NS));
+    CHECK(seglog_sync(&l) == 0 && l.unsynced == 0);
+    CHECK(l.appended == SEGLOG_SYNC_EVERY + 1);
+    CHECK(seglog_close(&l) == 0 && l.fd == -1);
+    CHECK(seglog_close(&l) == 0); /* second close is harmless */
+
+    CHECK(file_size(name) == (off_t)(sizeof(h) + (SEGLOG_SYNC_EVERY + 1) * sizeof(got)));
+    path_of(p, sizeof(p), name);
+    FILE *f = fopen(p, "rb");
+    CHECK(f && fread(&h, sizeof(h), 1, f) == 1);
+    CHECK(memcmp(h.magic, SEGLOG_MAGIC, 8) == 0);
+    CHECK(h.boot_id == 7 && h.boot_wall_s == 1761600000u && h.version == SEGLOG_VERSION);
+    CHECK(h.crc32 == crc32_of(&h, offsetof(struct seglog_header, crc32)));
+    for (uint32_t i = 0; f && i <= SEGLOG_SYNC_EVERY; i++) {
+        struct cs370_record want = rec(i);
+        CHECK(fread(&got, sizeof(got), 1, f) == 1 && memcmp(&got, &want, sizeof(got)) == 0);
+    }
+    if (f)
+        fclose(f);
+
+    /* The same boot_id never reopens (and so never overwrites) a segment. */
+    errno = 0;
+    CHECK(seglog_open(&l, dir, 7, 0, NULL, 0) == -1 && errno == EEXIST);
+    CHECK(l.state == SEGLOG_OK && l.fd == -1);
+    CHECK(file_size(name) == (off_t)(sizeof(h) + (SEGLOG_SYNC_EVERY + 1) * sizeof(got)));
+    remove_file(name);
+}
+
+/* ENOSPC stops the log for good; later appends are refused, close is clean. */
+static void test_enospc(void)
+{
+    struct seglog l;
+    struct cs370_record r = rec(1);
+    int fd = open("/dev/full", O_WRONLY | O_APPEND | O_CLOEXEC);
+
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return;
+    seglog_init(&l);
+    CHECK(seglog_attach(&l, fd) == 0);
+    errno = 0;
+    CHECK(seglog_append(&l, &r, 0) == -1 && errno == ENOSPC);
+    CHECK(l.state == SEGLOG_FULL && l.err == ENOSPC);
+    CHECK(strcmp(seglog_state_name(l.state), "enospc") == 0);
+    errno = 0;
+    CHECK(seglog_append(&l, &r, 1) == -1 && errno == ENOSPC);
+    CHECK(l.appended == 0 && l.unsynced == 0);
+    CHECK(seglog_sync_deadline(&l) == UINT64_MAX);
+    CHECK(seglog_close(&l) == 0);
+}
+
+/* A non-ENOSPC write error stops the log as FAILED. */
+static void test_write_error(void)
+{
+    struct seglog l;
+    struct cs370_record r = rec(1);
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC); /* write -> EBADF */
+
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return;
+    seglog_init(&l);
+    CHECK(seglog_attach(&l, fd) == 0);
+    CHECK(seglog_append(&l, &r, 0) == -1 && errno == EBADF);
+    CHECK(l.state == SEGLOG_FAILED && l.err == EBADF);
+    CHECK(seglog_append(&l, &r, 0) == -1);
+    CHECK(seglog_close(&l) == 0);
+}
+
+/* A record torn by a short write is cut back off: the file stays
+ * header + whole records, and the records before it were synced. */
+static void test_torn_write(void)
+{
+    struct seglog l;
+    struct rlimit old, lim;
+    char name[64];
+    off_t whole = (off_t)(sizeof(struct seglog_header) + 2 * sizeof(struct cs370_record));
+    struct cs370_record r;
+
+    CHECK(seglog_open(&l, dir, 9, 0, name, sizeof(name)) == 0);
+    for (uint32_t i = 0; i < 2; i++) {
+        r = rec(i);
+        CHECK(seglog_append(&l, &r, 0) == 0);
+    }
+    CHECK(l.unsynced == 2);
+
+    CHECK(getrlimit(RLIMIT_FSIZE, &old) == 0);
+    lim = old;
+    lim.rlim_cur = (rlim_t)whole + 16; /* half of the next record fits */
+    signal(SIGXFSZ, SIG_IGN);
+    CHECK(setrlimit(RLIMIT_FSIZE, &lim) == 0);
+    r = rec(2);
+    errno = 0;
+    CHECK(seglog_append(&l, &r, 0) == -1 && errno == EFBIG);
+    CHECK(setrlimit(RLIMIT_FSIZE, &old) == 0);
+    signal(SIGXFSZ, SIG_DFL);
+
+    CHECK(l.state == SEGLOG_FAILED && l.err == EFBIG);
+    CHECK(l.unsynced == 0); /* the two good records got their fdatasync */
+    CHECK(l.size == whole && file_size(name) == whole);
+    CHECK(seglog_close(&l) == 0);
+    remove_file(name);
+}
+
+int main(void)
+{
+    if (!mkdtemp(dir)) {
+        perror("mkdtemp");
+        return 1;
+    }
+
+    test_boot_id();
+    test_append_and_sync();
+    test_enospc();
+    test_write_error();
+    test_torn_write();
+
+    if (rmdir(dir) != 0)
+        perror("rmdir test dir");
+    if (failures == 0)
+        puts("test_seglog: ok");
+    return failures ? 1 : 0;
+}

@@ -1,0 +1,347 @@
+#include "seglog.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define BOOT_ID_FILE "boot_id"
+#define BOOT_ID_TMP  "boot_id.tmp"
+
+/* Writes "<dir>/<name>" into buf; ENAMETOOLONG if it does not fit. */
+static int join(char *buf, size_t len, const char *dir, const char *name)
+{
+    int n = snprintf(buf, len, "%s/%s", dir, name);
+
+    if (n < 0 || (size_t)n >= len) {
+        errno = ENAMETOOLONG;
+        fprintf(stderr, "store: path %s/%s: %s\n", dir, name, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Closes fd, logging a failure; errno is preserved for the caller. */
+static void close_quiet(int fd, const char *what)
+{
+    int e = errno;
+
+    if (fd >= 0 && close(fd) != 0)
+        fprintf(stderr, "store: close %s: %s\n", what, strerror(errno));
+    errno = e;
+}
+
+/* write() until len bytes are out, retrying EINTR. *done is how many bytes
+ * reached the file, also on failure. */
+static int write_all(int fd, const void *buf, size_t len, size_t *done)
+{
+    const unsigned char *p = buf;
+
+    *done = 0;
+    while (*done < len) {
+        ssize_t n = write(fd, p + *done, len - *done);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        *done += (size_t)n;
+    }
+    return 0;
+}
+
+/* fsync on a directory, so a create or rename inside it is durable. */
+static int fsync_dir(const char *dir)
+{
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    if (fd < 0) {
+        fprintf(stderr, "store: open dir %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    if (fsync(fd) != 0) {
+        fprintf(stderr, "store: fsync dir %s: %s\n", dir, strerror(errno));
+        close_quiet(fd, dir);
+        return -1;
+    }
+    if (close(fd) != 0) {
+        fprintf(stderr, "store: close dir %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Stops the log for good after error e from `what` and logs it once. After a
+ * failed write (not a failed fdatasync, which must never be retried), the
+ * records written before it get one fdatasync so they are not lost too. */
+static void stop(struct seglog *l, int e, const char *what, int sync_earlier)
+{
+    l->state = e == ENOSPC ? SEGLOG_FULL : SEGLOG_FAILED;
+    l->err = e;
+    if (e == ENOSPC)
+        fprintf(stderr, "store ENOSPC: %s failed, appends stopped\n", what);
+    else
+        fprintf(stderr, "store write error: %s: %s, appends stopped\n", what, strerror(e));
+
+    if (sync_earlier && l->fd >= 0 && l->unsynced) {
+        if (fdatasync(l->fd) == 0)
+            l->unsynced = 0;
+        else
+            fprintf(stderr, "store: fdatasync after %s: %s, unsynced=%u may be lost\n",
+                    what, strerror(errno), l->unsynced);
+    }
+    errno = e;
+}
+
+void seglog_init(struct seglog *l)
+{
+    memset(l, 0, sizeof(*l));
+    l->fd = -1;
+    l->state = SEGLOG_OK;
+}
+
+const char *seglog_state_name(enum seglog_state s)
+{
+    switch (s) {
+    case SEGLOG_OK:
+        return "ok";
+    case SEGLOG_FULL:
+        return "enospc";
+    case SEGLOG_FAILED:
+        return "failed";
+    }
+    return "?";
+}
+
+/* Parses the boot_id file body: decimal digits, optionally one '\n'. */
+static int parse_boot_id(const char *s, uint64_t *out)
+{
+    char *end;
+
+    if (*s < '0' || *s > '9')
+        return -1;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || (*end != '\0' && strcmp(end, "\n") != 0) || v == UINT64_MAX)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+int seglog_next_boot_id(const char *dir, uint64_t *out)
+{
+    char path[PATH_MAX], tmp[PATH_MAX], buf[32];
+    uint64_t cur = 0;
+    size_t done;
+    ssize_t n;
+    int fd = -1, made_tmp = 0, e;
+
+    if (join(path, sizeof(path), dir, BOOT_ID_FILE) != 0 ||
+        join(tmp, sizeof(tmp), dir, BOOT_ID_TMP) != 0)
+        return -1;
+
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && errno != ENOENT) {
+        fprintf(stderr, "store: open %s: %s\n", path, strerror(errno));
+        goto fail;
+    }
+    if (fd >= 0) {
+        do
+            n = read(fd, buf, sizeof(buf) - 1);
+        while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            fprintf(stderr, "store: read %s: %s\n", path, strerror(errno));
+            goto fail;
+        }
+        buf[n] = '\0';
+        if (close(fd) != 0) {
+            fd = -1;
+            fprintf(stderr, "store: close %s: %s\n", path, strerror(errno));
+            goto fail;
+        }
+        fd = -1;
+        if (parse_boot_id(buf, &cur) != 0) {
+            errno = EINVAL;
+            fprintf(stderr, "store: %s does not hold a boot id counter\n", path);
+            goto fail;
+        }
+    }
+
+    n = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", cur + 1);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "store: open %s: %s\n", tmp, strerror(errno));
+        goto fail;
+    }
+    made_tmp = 1;
+    if (write_all(fd, buf, (size_t)n, &done) != 0) {
+        fprintf(stderr, "store: write %s: %s\n", tmp, strerror(errno));
+        goto fail;
+    }
+    if (fsync(fd) != 0) {
+        fprintf(stderr, "store: fsync %s: %s\n", tmp, strerror(errno));
+        goto fail;
+    }
+    if (close(fd) != 0) {
+        fd = -1;
+        fprintf(stderr, "store: close %s: %s\n", tmp, strerror(errno));
+        goto fail;
+    }
+    fd = -1;
+    if (rename(tmp, path) != 0) {
+        fprintf(stderr, "store: rename %s: %s\n", tmp, strerror(errno));
+        goto fail;
+    }
+    made_tmp = 0;
+    if (fsync_dir(dir) != 0)
+        goto fail;
+    *out = cur + 1;
+    return 0;
+
+fail:
+    e = errno;
+    close_quiet(fd, tmp);
+    if (made_tmp && unlink(tmp) != 0)
+        fprintf(stderr, "store: unlink %s: %s\n", tmp, strerror(errno));
+    errno = e;
+    return -1;
+}
+
+int seglog_open(struct seglog *l, const char *dir, uint64_t boot_id, uint64_t wall_s,
+                char *name, size_t name_len)
+{
+    char seg[64], path[PATH_MAX];
+    struct seglog_header h;
+    size_t done;
+    int fd = -1, e;
+
+    seglog_init(l);
+    snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-0.cs370", boot_id);
+    if (join(path, sizeof(path), dir, seg) != 0)
+        return -1;
+    if (name && name_len)
+        snprintf(name, name_len, "%s", seg);
+
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        e = errno;
+        fprintf(stderr, "store: create %s: %s\n", path, strerror(e));
+        if (e == ENOSPC)
+            stop(l, e, "create segment", 0);
+        errno = e;
+        return -1;
+    }
+
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, SEGLOG_MAGIC, sizeof(h.magic));
+    h.boot_id = boot_id;
+    h.boot_wall_s = wall_s;
+    h.version = SEGLOG_VERSION;
+    h.crc32 = crc32_of(&h, offsetof(struct seglog_header, crc32));
+
+    if (write_all(fd, &h, sizeof(h), &done) != 0) {
+        fprintf(stderr, "store: write header %s: %s\n", path, strerror(errno));
+        goto fail;
+    }
+    if (fdatasync(fd) != 0) {
+        fprintf(stderr, "store: fdatasync %s: %s\n", path, strerror(errno));
+        goto fail;
+    }
+    if (fsync_dir(dir) != 0 || seglog_attach(l, fd) != 0)
+        goto fail;
+    return 0;
+
+fail:
+    /* A segment without a durable header is useless; remove it. */
+    e = errno;
+    close_quiet(fd, path);
+    if (unlink(path) != 0)
+        fprintf(stderr, "store: unlink %s: %s\n", path, strerror(errno));
+    if (e == ENOSPC)
+        stop(l, e, "segment header", 0);
+    errno = e;
+    return -1;
+}
+
+int seglog_attach(struct seglog *l, int fd)
+{
+    struct stat st;
+
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "store: fstat segment: %s\n", strerror(errno));
+        return -1;
+    }
+    l->fd = fd;
+    l->size = st.st_size;
+    return 0;
+}
+
+int seglog_append(struct seglog *l, const struct cs370_record *r, uint64_t now)
+{
+    size_t done;
+
+    if (l->state != SEGLOG_OK || l->fd < 0) {
+        errno = l->err ? l->err : EBADF;
+        return -1;
+    }
+    if (write_all(l->fd, r, sizeof(*r), &done) != 0) {
+        int e = errno;
+        /* Cut a partial record back off so the file stays whole records. */
+        if (done > 0 && ftruncate(l->fd, l->size) != 0)
+            fprintf(stderr, "store: ftruncate after short write: %s, torn record left at %jd\n",
+                    strerror(errno), (intmax_t)l->size);
+        stop(l, e, "write", 1);
+        return -1;
+    }
+    l->size += (off_t)sizeof(*r);
+    l->appended++;
+    if (l->unsynced++ == 0)
+        l->first_unsynced_ns = now;
+    if (l->unsynced >= SEGLOG_SYNC_EVERY)
+        return seglog_sync(l);
+    return 0;
+}
+
+int seglog_sync_due(const struct seglog *l, uint64_t now)
+{
+    return now >= seglog_sync_deadline(l);
+}
+
+uint64_t seglog_sync_deadline(const struct seglog *l)
+{
+    if (l->state != SEGLOG_OK || l->fd < 0 || l->unsynced == 0)
+        return UINT64_MAX;
+    return l->first_unsynced_ns + SEGLOG_SYNC_NS;
+}
+
+int seglog_sync(struct seglog *l)
+{
+    if (l->state != SEGLOG_OK || l->fd < 0 || l->unsynced == 0)
+        return 0;
+    if (fdatasync(l->fd) != 0) {
+        int e = errno;
+        fprintf(stderr, "store: fdatasync: %s, unsynced=%u may be lost\n", strerror(e),
+                l->unsynced);
+        stop(l, e, "fdatasync", 0);
+        return -1;
+    }
+    l->unsynced = 0;
+    return 0;
+}
+
+int seglog_close(struct seglog *l)
+{
+    int rc = seglog_sync(l);
+
+    if (l->fd >= 0 && close(l->fd) != 0) {
+        fprintf(stderr, "store: close segment: %s\n", strerror(errno));
+        rc = -1;
+    }
+    l->fd = -1;
+    return rc;
+}
