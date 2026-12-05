@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include "record.h"
 #include "seglog.h"
@@ -81,6 +82,18 @@ static void remove_file(const char *name)
 
     path_of(p, sizeof(p), name);
     unlink(p);
+}
+
+/* Backdates (or forward-dates) a file's mtime, the "injected clock" for
+ * retention tests: it lets a test pick an arbitrary "now" and set each
+ * file's age relative to it, with no real waiting. */
+static void set_mtime(const char *name, time_t t)
+{
+    char p[PATH_MAX];
+    struct utimbuf tb = {t, t};
+
+    path_of(p, sizeof(p), name);
+    CHECK(utime(p, &tb) == 0);
 }
 
 /* Reads the whole file into a malloc'd buffer (caller frees); *len is its
@@ -481,6 +494,247 @@ static void test_recover_open_failure(void)
     CHECK(rmdir(p) == 0);
 }
 
+/* seglog_should_rotate() only fires at or past max_bytes, and never while
+ * the log has already stopped. */
+static void test_should_rotate(void)
+{
+    struct seglog l;
+    char name[64];
+    off_t sz;
+
+    CHECK(seglog_open(&l, dir, 40, 0, name, sizeof(name)) == 0);
+    CHECK(!seglog_should_rotate(&l, l.size + 1));
+    for (uint32_t i = 0; i < 2; i++) {
+        struct cs370_record r = rec(i);
+        CHECK(seglog_append(&l, &r, i) == 0);
+    }
+    sz = l.size;
+    CHECK(!seglog_should_rotate(&l, sz + 1));
+    CHECK(seglog_should_rotate(&l, sz));
+    CHECK(seglog_should_rotate(&l, sz - 1));
+    CHECK(seglog_close(&l) == 0);
+    remove_file(name);
+}
+
+/* Rotation closes the current segment (fully synced) and opens the next
+ * index under the same boot_id; appended stays cumulative across it, since
+ * it counts records for the boot, not the file. */
+static void test_rotate(void)
+{
+    const size_t hdr = sizeof(struct seglog_header), rsz = sizeof(struct cs370_record);
+    struct seglog l;
+    struct seglog_header h;
+    char name0[64], name1[64], p[PATH_MAX];
+    FILE *f;
+
+    CHECK(seglog_open(&l, dir, 50, 11, name0, sizeof(name0)) == 0);
+    CHECK(strcmp(name0, "seg-50-0.cs370") == 0);
+    for (uint32_t i = 0; i < 3; i++) {
+        struct cs370_record r = rec(i);
+        CHECK(seglog_append(&l, &r, i) == 0);
+    }
+    CHECK(l.appended == 3);
+
+    CHECK(seglog_rotate(&l, dir, 22, name1, sizeof(name1)) == 0);
+    CHECK(strcmp(name1, "seg-50-1.cs370") == 0);
+    CHECK(l.boot_id == 50 && l.index == 1);
+    CHECK(l.size == (off_t)hdr); /* fresh file: header only */
+    CHECK(l.appended == 3);      /* cumulative, not reset by rotation */
+    CHECK(l.unsynced == 0 && l.state == SEGLOG_OK);
+
+    for (uint32_t i = 3; i < 5; i++) {
+        struct cs370_record r = rec(i);
+        CHECK(seglog_append(&l, &r, i) == 0);
+    }
+    CHECK(l.appended == 5);
+    CHECK(seglog_close(&l) == 0);
+
+    CHECK(file_size(name0) == (off_t)(hdr + 3 * rsz));
+    CHECK(file_size(name1) == (off_t)(hdr + 2 * rsz));
+
+    path_of(p, sizeof(p), name1);
+    f = fopen(p, "rb");
+    CHECK(f != NULL && fread(&h, sizeof(h), 1, f) == 1);
+    CHECK(h.boot_id == 50 && h.boot_wall_s == 22);
+    CHECK(h.crc32 == crc32_of(&h, offsetof(struct seglog_header, crc32)));
+    if (f)
+        fclose(f);
+
+    remove_file(name0);
+    remove_file(name1);
+}
+
+/* Several rotations in a row keep walking the index forward under the same
+ * boot_id, and appended keeps accumulating across every one of them. */
+static void test_rotate_sequence(void)
+{
+    const size_t hdr = sizeof(struct seglog_header), rsz = sizeof(struct cs370_record);
+    struct seglog l;
+    char names[4][64];
+
+    CHECK(seglog_open(&l, dir, 60, 0, names[0], sizeof(names[0])) == 0);
+    for (int step = 1; step < 4; step++) {
+        struct cs370_record r = rec((uint32_t)step);
+        CHECK(seglog_append(&l, &r, 0) == 0);
+        CHECK(seglog_rotate(&l, dir, 0, names[step], sizeof(names[step])) == 0);
+        CHECK(l.index == (uint32_t)step);
+    }
+    CHECK(l.appended == 3);
+    CHECK(seglog_close(&l) == 0);
+
+    for (int step = 0; step < 4; step++) {
+        char want[64];
+
+        snprintf(want, sizeof(want), "seg-60-%d.cs370", step);
+        CHECK(strcmp(names[step], want) == 0);
+    }
+    CHECK(file_size(names[0]) == (off_t)(hdr + rsz));
+    CHECK(file_size(names[3]) == (off_t)hdr); /* the last one: no records appended yet */
+
+    for (int step = 0; step < 4; step++)
+        remove_file(names[step]);
+}
+
+/* Once rotation exists, only the *last* segment of a boot can have a torn
+ * tail: recovery must find it by scanning for the highest index, not by
+ * assuming index 0. */
+static void test_recover_after_rotation(void)
+{
+    const size_t hdr = sizeof(struct seglog_header), rsz = sizeof(struct cs370_record);
+    struct seglog l;
+    char name0[64], name1[64];
+    unsigned char *whole1;
+    size_t len1;
+
+    CHECK(seglog_open(&l, dir, 30, 0, name0, sizeof(name0)) == 0);
+    for (uint32_t i = 0; i < 3; i++) {
+        struct cs370_record r = rec(i);
+        CHECK(seglog_append(&l, &r, i) == 0);
+    }
+    CHECK(seglog_sync(&l) == 0);
+    CHECK(seglog_rotate(&l, dir, 0, name1, sizeof(name1)) == 0);
+    for (uint32_t i = 3; i < 6; i++) {
+        struct cs370_record r = rec(i);
+        CHECK(seglog_append(&l, &r, i) == 0);
+    }
+    CHECK(seglog_close(&l) == 0);
+
+    whole1 = read_whole(name1, &len1);
+    CHECK(whole1 != NULL && len1 == hdr + 3 * rsz);
+    if (whole1) {
+        write_whole(name1, whole1, len1 - 5); /* torn tail: the last record is cut */
+        free(whole1);
+    }
+
+    CHECK(seglog_recover(dir, 30) == 0);
+    CHECK(file_size(name0) == (off_t)(hdr + 3 * rsz)); /* index 0: untouched */
+    CHECK(file_size(name1) == (off_t)(hdr + 2 * rsz)); /* index 1: torn record gone */
+
+    remove_file(name0);
+    remove_file(name1);
+}
+
+/* Segments older than max_age_s (by mtime, as of the injected now_wall_s)
+ * are deleted; newer ones survive. */
+static void test_retain_by_age(void)
+{
+    const uint64_t now = 1700000000ull, max_age = 14ull * 24 * 3600;
+    char old_name[64], new_name[64];
+
+    build_segment(70, 1, old_name, sizeof(old_name));
+    build_segment(71, 1, new_name, sizeof(new_name));
+    set_mtime(old_name, (time_t)(now - max_age - 1));
+    set_mtime(new_name, (time_t)(now - max_age + 1));
+
+    CHECK(seglog_retain(dir, now, max_age, NULL) == 0);
+    CHECK(file_size(old_name) == -1);
+    CHECK(file_size(new_name) > 0);
+
+    remove_file(new_name);
+}
+
+/* age == max_age_s (exactly at the boundary) is treated as "at or past
+ * retention" and deleted, not kept one more instant. */
+static void test_retain_boundary_exact(void)
+{
+    const uint64_t now = 1700000000ull, max_age = 1000ull;
+    char name[64];
+
+    build_segment(72, 1, name, sizeof(name));
+    set_mtime(name, (time_t)(now - max_age));
+
+    CHECK(seglog_retain(dir, now, max_age, NULL) == 0);
+    CHECK(file_size(name) == -1);
+}
+
+/* The segment currently being written to is never deleted, no matter how
+ * old its mtime claims to be. */
+static void test_retain_keeps_active(void)
+{
+    const uint64_t now = 1700000000ull, max_age = 1000ull;
+    char name[64];
+
+    build_segment(73, 1, name, sizeof(name));
+    set_mtime(name, (time_t)(now - max_age - 100));
+
+    CHECK(seglog_retain(dir, now, max_age, name) == 0);
+    CHECK(file_size(name) > 0);
+
+    remove_file(name);
+}
+
+/* A file that doesn't match seg-<id>-<n>.cs370 exactly is never touched,
+ * however old it is. max_age_s = 0 is deliberately the most aggressive
+ * threshold possible (everything that *is* recognized gets deleted), so
+ * these surviving is proof they were never recognized, not that they
+ * happened to be new enough. */
+static void test_retain_ignores_non_segment_files(void)
+{
+    const uint64_t now = 1700000000ull;
+    static const char *names[] = {
+        "boot_id", "boot_id.tmp", "notaseg.txt",
+        "seg-abc-0.cs370", "seg-1-x.cs370", "seg-1-0.txt",
+    };
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        write_file(names[i], "x");
+        set_mtime(names[i], (time_t)(now - 1000000));
+    }
+
+    CHECK(seglog_retain(dir, now, 0, NULL) == 0);
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        CHECK(file_size(names[i]) > 0);
+        remove_file(names[i]);
+    }
+}
+
+/* A directory that could not even be opened is the only case that fails
+ * the whole sweep outright. */
+static void test_retain_opendir_failure(void)
+{
+    errno = 0;
+    CHECK(seglog_retain("/nonexistent-cs370-dir-for-test-seglog", 0, 0, NULL) == -1);
+}
+
+/* unlink() failing on one file (here: it is actually a directory, so
+ * EISDIR) is logged and returns -1, but does not stop or crash the sweep,
+ * and leaves that entry exactly as found. */
+static void test_retain_unlink_failure(void)
+{
+    const uint64_t now = 1700000000ull;
+    char name[] = "seg-99-0.cs370", p[PATH_MAX];
+    struct stat st;
+
+    path_of(p, sizeof(p), name);
+    CHECK(mkdir(p, 0700) == 0);
+    set_mtime(name, (time_t)(now - 1000000));
+
+    CHECK(seglog_retain(dir, now, 0, NULL) == -1);
+    CHECK(stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(rmdir(p) == 0);
+}
+
 int main(void)
 {
     if (!mkdtemp(dir)) {
@@ -499,6 +753,16 @@ int main(void)
     test_recover_middle_corruption();
     test_recover_bad_header();
     test_recover_open_failure();
+    test_should_rotate();
+    test_rotate();
+    test_rotate_sequence();
+    test_recover_after_rotation();
+    test_retain_by_age();
+    test_retain_boundary_exact();
+    test_retain_keeps_active();
+    test_retain_ignores_non_segment_files();
+    test_retain_opendir_failure();
+    test_retain_unlink_failure();
 
     if (rmdir(dir) != 0)
         perror("rmdir test dir");

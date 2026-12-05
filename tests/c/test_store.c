@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include "ipc.h"
 #include "record.h"
@@ -691,6 +692,88 @@ static void test_recover_boot_id_gap(void)
     finish_case(before);
 }
 
+/* CS370_SEGLOG_MAX_BYTES lets a test force rotation without writing 8 MiB:
+ * once the segment reaches it, the next good record goes into a new,
+ * higher-index segment under the same boot, mid-boot, with no restart. */
+static void test_rotation_via_store(void)
+{
+    int before = failures;
+    char buf[32];
+    pid_t pid;
+    int fd;
+
+    use_case_dir("rotate");
+    snprintf(buf, sizeof(buf), "%jd", (intmax_t)(HDR + 2 * REC));
+    setenv("CS370_SEGLOG_MAX_BYTES", buf, 1);
+
+    pid = start_store();
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 5);
+        CHECK(wait_counts(pid, 5, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    /* The limit is per-segment, so it keeps firing: 2 records each until
+     * the last one, which has only as many as are left to send. */
+    expect_segment("seg-1-0.cs370", 1, 0, 2);
+    expect_segment("seg-1-1.cs370", 1, 2, 4);
+    expect_segment("seg-1-2.cs370", 1, 4, 5);
+
+    unsetenv("CS370_SEGLOG_MAX_BYTES");
+    finish_case(before);
+}
+
+/* CS370_RETENTION_DAYS lets a test force deletion without waiting 14 real
+ * days: backdating a closed segment's mtime past a small override deletes
+ * it on the next start, through the real startup path, and never touches
+ * the segment the new boot is actively writing to. */
+static void test_retention_via_store(void)
+{
+    int before = failures;
+    char p[PATH_MAX];
+    struct utimbuf tb;
+    pid_t pid;
+    int fd;
+
+    use_case_dir("retain");
+    setenv("CS370_RETENTION_DAYS", "1", 1);
+
+    pid = start_store(); /* boot 1 */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 3);
+        CHECK(wait_counts(pid, 3, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+    expect_segment("seg-1-0.cs370", 1, 0, 3);
+
+    snprintf(p, sizeof(p), "%s/seg-1-0.cs370", data_dir);
+    tb.actime = tb.modtime = time(NULL) - 2 * 24 * 3600; /* 2 days: past the 1-day limit */
+    CHECK(utime(p, &tb) == 0);
+
+    pid = start_store(); /* boot 2: deletes boot 1's now-old segment on the way up */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 50, 52);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("store retention deleted seg-1-0.cs370"));
+    CHECK(seg_size("seg-1-0.cs370") == -1);
+    expect_segment("seg-2-0.cs370", 2, 50, 52); /* the active segment is never swept */
+
+    unsetenv("CS370_RETENTION_DAYS");
+    finish_case(before);
+}
+
 int main(void)
 {
     if (!mkdtemp(base)) {
@@ -708,6 +791,8 @@ int main(void)
     test_recover_on_restart();
     test_recover_first_boot_skipped();
     test_recover_boot_id_gap();
+    test_rotation_via_store();
+    test_retention_via_store();
 
     if (rmdir(base) != 0)
         perror("rmdir test dir");
