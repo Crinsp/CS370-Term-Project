@@ -18,8 +18,12 @@ TESTS   := $(BUILD)/test_crc32 $(BUILD)/test_record $(BUILD)/test_ipc \
 all: $(BINS)
 
 # Per-binary extra sources; the pattern rules below compile every .c prerequisite.
-$(BUILD)/hub: src/hub/queue.c src/hub/queue.h
-$(BUILD)/test_hub_queue: src/hub/queue.c src/hub/queue.h
+# Hub sources besides main.c, shared by the hub and every test that links them.
+# A new hub binary or test lists $(HUB_SRCS) $(HUB_HDRS) here instead of
+# repeating file names (issue #45).
+HUB_SRCS := src/hub/queue.c
+HUB_HDRS := src/hub/queue.h
+$(BUILD)/hub $(BUILD)/test_hub_queue: $(HUB_SRCS) $(HUB_HDRS)
 $(BUILD)/test_hub_queue: CFLAGS += -Isrc/hub
 # test_hub runs the real hub binary.
 $(BUILD)/test_hub: $(BUILD)/hub
