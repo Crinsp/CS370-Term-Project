@@ -1,14 +1,18 @@
 # systemd --user unit (systemctl --user enable --now); no User= because
-# user units already run as the user who owns the --user instance. %h
-# expands to that user's home at the unit's checkout path -- each person
-# installs from their own clone, not a shared /srv/cs370 release (never
-# edit that one directly, see CLAUDE.md).
+# user units already run as the user who owns the --user instance. Each
+# person installs from their own clone, not a shared /srv/cs370 release
+# (never edit that one directly, see CLAUDE.md), and not necessarily at
+# the same path -- @CS370_REPO@ below is a placeholder, substituted at
+# install time (same convention as systemd/cs370-durability.service):
+#   sed "s|@CS370_REPO@|$(pwd)|" systemd/cs370-store.service \
+#     > ~/.config/systemd/user/cs370-store.service
+#   systemctl --user daemon-reload
 [Unit]
 Description=cs370 store (segment log, docs/DESIGN.md section 4)
 
 [Service]
 Type=simple
-ExecStart=%h/work/cs370-term-project/build/store
+ExecStart=@CS370_REPO@/build/store
 Restart=on-failure
 RestartSec=2
 

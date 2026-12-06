@@ -70,6 +70,12 @@ SETTLE_SECONDS="${CS370_DURABILITY_SETTLE_SECONDS:-5}"  # let the store's recove
 # to sit through this real-use delay.
 CUT_FAILSAFE_SLEEP_S="${CS370_DURABILITY_CUT_FAILSAFE_SLEEP_S:-5}"
 SYSRQ_TRIGGER="${CS370_DURABILITY_SYSRQ_TRIGGER:-/proc/sysrq-trigger}"
+# Read, never written: whether sysrq is enabled at all. 0 disables every
+# sysrq function including the 'b' this script relies on; any other
+# value (1 = all, or a bitmask of specific functions) is treated as
+# "probably fine, proceed" -- this is a preflight sanity check, not a
+# guarantee the 'b' bit specifically is set in some narrower bitmask.
+SYSRQ_CONTROL="${CS370_DURABILITY_SYSRQ_CONTROL:-/proc/sys/kernel/sysrq}"
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Home directory of whoever owns this checkout -- not $HOME, see the
@@ -288,6 +294,10 @@ $new_row"
     fi
 fi
 
+# $RANDOM is bash's 15-bit PRNG (0-32767), not cryptographically random --
+# fine here, this only needs to avoid landing on the same phase of the
+# sensors' write cycle every time (see RUN_SECONDS_MIN/MAX above), not to
+# resist an adversary.
 RUN_SECONDS=$(( RUN_SECONDS_MIN + RANDOM % (RUN_SECONDS_MAX - RUN_SECONDS_MIN + 1) ))
 echo "cs370-durability: cycle $cycle, letting the pipeline write for ${RUN_SECONDS}s before the next cut"
 sleep "$RUN_SECONDS"
@@ -319,6 +329,19 @@ pending_cut_mono_ns="$cut_mono_ns"
 pending_boot_id="$boot_id"
 pending_run_seconds="$RUN_SECONDS"
 save_state
+
+# Preflight: distinguish "sysrq is disabled system-wide" from whatever
+# generic I/O error the trigger write below would otherwise produce (a
+# plain `echo b > path` failure under `set -e` prints only bash's own
+# "path: Permission denied"-style message, with no hint of *why*).
+# pending state (saved above) is already set either way, so this is
+# bounded-safe via MAX_BOOT_ATTEMPTS same as any other failure here --
+# just more diagnosable than a bare I/O error would have been.
+sysrq_value="$(cat "$SYSRQ_CONTROL" 2>/dev/null || echo "unreadable")"
+if [ "$sysrq_value" = "0" ]; then
+    echo "cs370-durability: $SYSRQ_CONTROL reads 0 (sysrq fully disabled) -- cannot cut power via $SYSRQ_TRIGGER this boot" >&2
+    exit 1
+fi
 
 echo "cs370-durability: cutting now (boot_id=$boot_id, cut_ts=$cut_ts, cut_mono_ns=$cut_mono_ns)"
 echo b > "$SYSRQ_TRIGGER"

@@ -32,13 +32,16 @@ chmod +x "$FAKE_BIN/systemctl"
 STATE_DIR="$WORK/state"
 DATA_DIR="$WORK/data"
 SYSRQ="$WORK/sysrq"
+SYSRQ_CONTROL="$WORK/sysrq-control"
 mkdir -p "$DATA_DIR"
 touch "$SYSRQ"
+printf '1' > "$SYSRQ_CONTROL"  # "enabled" -- the real host's own sysrq setting must not affect this test
 
 export PATH="$FAKE_BIN:$PATH"
 export CS370_DURABILITY_STATE_DIR="$STATE_DIR"
 export CS370_DATA_DIR="$DATA_DIR"
 export CS370_DURABILITY_SYSRQ_TRIGGER="$SYSRQ"
+export CS370_DURABILITY_SYSRQ_CONTROL="$SYSRQ_CONTROL"
 export CS370_DURABILITY_CUT_FAILSAFE_SLEEP_S=0
 export CS370_DURABILITY_RUN_SECONDS_MIN=0
 export CS370_DURABILITY_RUN_SECONDS_MAX=0
@@ -207,5 +210,16 @@ $BOOT_OUTPUT" ;; esac
 write_boot_id 301
 run_boot
 assert_boot "boot H: fresh boot_id=301 is accepted after the stale skip" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=301"
+
+# --- Test 5: sysrq disabled is a distinct, diagnosable failure ---
+rm -rf "$STATE_DIR"
+rm -f "$DATA_DIR"/seg-*.cs370
+write_boot_id 400
+printf '0' > "$SYSRQ_CONTROL"  # fully disabled
+run_boot
+assert_boot "boot I: sysrq disabled is caught before the trigger write" 1 "$BOOT_RC" "$BOOT_OUTPUT" "sysrq fully disabled"
+case "$BOOT_OUTPUT" in *"cutting now"*) fail "boot I: must not have attempted the cut once sysrq reads 0:
+$BOOT_OUTPUT" ;; esac
+printf '1' > "$SYSRQ_CONTROL"  # restore for anything that runs after
 
 echo "all durability_cycle.sh tests passed"
