@@ -1,13 +1,608 @@
-/* sensord <dht|light>: skeleton only. Real sampling arrives with docs/DESIGN.md section 1. */
+/*
+ * sensord <dht|light>: samples one source at its design rate and forwards
+ * sealed records to the hub on $CS370_RUN_DIR/hub.sock (docs/DESIGN.md
+ * section 1, IPC contract). This change covers only the fake path, so the
+ * whole pipeline runs on a PC before any hardware code exists; a real
+ * sensor backend arrives in a later change.
+ *
+ * Fake vs. real: CS370_FAKE_SENSORS=1/0 overrides; otherwise fake unless
+ * /proc/device-tree/model says this is a Raspberry Pi (same rule as
+ * sensors/__init__.py's get_sensors(), so a dev machine and the Pi agree).
+ * Real is not implemented yet: it logs and exits 1, the same shape as a
+ * missing dht11 overlay in the failure-mode table.
+ *
+ * sensord does not buffer. While the hub is down, or its socket is full,
+ * every sample is dropped and counted (never held for later); seq still
+ * increments on a dropped sample, so the gap it leaves is visible once the
+ * hub is back. Reconnection uses the shared backoff (ipc.h): 500 ms,
+ * doubling to 8 s.
+ *
+ * Structure: one thread, one poll() loop, the same shape as hub/store: the
+ * signal self-pipe, then the hub connection when one is up. Once connected,
+ * every fd is non-blocking, so a hub that accepts and then stalls cannot
+ * block sampling. connect() itself is still a blocking call (ipc.c has no
+ * non-blocking connect), so a hub whose accept backlog is full could stall
+ * it briefly; fixing that is ipc.c's call, shared with hub and store, and
+ * out of this change's scope.
+ *
+ * Signals: SIGTERM/SIGINT stop it; SIGUSR1 prints a heartbeat line now.
+ * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock failure
+ * (or on real hardware, not implemented yet), 2 on a bad command line.
+ *
+ * File layout (each section only uses what is defined above it):
+ *   1. constants and types   4. fake generator         7. poll loop
+ *   2. small utilities       5. status logging         8. lifecycle and main()
+ *   3. signals                6. hub link
+ */
+#define _GNU_SOURCE /* pipe2 */
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
+#include "ipc.h"
+#include "record.h"
+
+/* ------------------------------------------------------------------------
+ * 1. Constants and types
+ * ---------------------------------------------------------------------- */
+
+#define NS_PER_MS    1000000ull
+#define NS_PER_S     1000000000ull
+#define HEARTBEAT_NS (30ull * NS_PER_S) /* CLAUDE.md: heartbeat within 60 s */
+#define DROP_LOG_NS  (10ull * NS_PER_S) /* at most one drop line per 10 s */
+#define FAKE_PI      3.14159265358979323846
+
+/* Fake generator bounds (docs/DESIGN.md's SUSPECT ranges give plenty of
+ * headroom; these stay comfortably inside them): DHT11 temp/RH drift by at
+ * most one step per sample, and lux follows a 0..MAX daylight curve. */
+#define FAKE_TEMP_LO_C      18.0
+#define FAKE_TEMP_HI_C      32.0
+#define FAKE_TEMP_STEP_C     0.3
+#define FAKE_RH_LO_PCT      30.0
+#define FAKE_RH_HI_PCT      85.0
+#define FAKE_RH_STEP_PCT     1.0
+#define FAKE_LUX_MAX       400.0
+#define FAKE_LUX_NOISE_MAX   5.0
+#define FAKE_TEMP_START_C   24.0
+#define FAKE_RH_START_PCT   50.0
+
+/* record.h stores temp_c/rh as degC/%RH x10. */
+#define RECORD_TENTHS 10.0
+
+enum { SLOT_SIG, SLOT_HUB, POLL_MAX };
+
+/* One process samples exactly one source, at that source's design rate. */
+struct source_cfg {
+    const char *name;
+    enum cs370_record_source id;
+    uint64_t period_ns;
+};
+
+static const struct source_cfg SOURCES[] = {
+    {"dht", CS370_SOURCE_DHT, 2 * NS_PER_S},      /* 0.5 Hz */
+    {"light", CS370_SOURCE_LIGHT, NS_PER_S / 2},  /* 2 Hz */
+};
+
+/* All sensord state. hub_fd is -1 when unset, so cleanup can close whatever
+ * exists without tracking how far startup got. */
+struct sensord {
+    const struct source_cfg *src;
+    int hub_fd;                 /* connection to hub.sock (non-blocking), or -1 */
+    struct cs370_backoff backoff;
+    uint64_t next_connect_ns;   /* earliest next hub connect attempt (monotonic) */
+    uint64_t next_sample_ns;    /* when the next sample is due (monotonic) */
+    uint64_t next_heartbeat_ns; /* when the next periodic heartbeat is due */
+    uint64_t last_drop_log_ns;  /* when the drop total was last logged */
+    uint64_t logged_dropped;    /* the drop total that line reported */
+    uint64_t dropped;           /* samples that never reached the hub */
+    uint64_t sent;              /* samples delivered to the hub */
+    uint32_t seq;               /* per-source sequence number */
+    double fake_temp_c;         /* DHT fake state: drifts slowly like a real room */
+    double fake_rh;
+    char hub_path[PATH_MAX];
+};
+
+static struct sensord sensord;
+static int sig_pipe[2] = {-1, -1};
+
+/* ------------------------------------------------------------------------
+ * 2. Small utilities
+ * ---------------------------------------------------------------------- */
+
+/* As in hub/store: CLOCK_MONOTONIC failing means something is badly wrong
+ * and every timer here depends on it, so exit rather than run on bogus
+ * time. The kernel closes our fds; the next start reconnects from scratch. */
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        fprintf(stderr, "sensord: clock_gettime: %s, exiting\n", strerror(errno));
+        exit(1);
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* Wall-clock seconds for the record; advisory, so a failure is logged and
+ * recorded as 0 (same treatment as store's wall_s()). */
+static uint32_t wall_s(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        fprintf(stderr, "sensord: clock_gettime realtime: %s\n", strerror(errno));
+        return 0;
+    }
+    return (uint32_t)ts.tv_sec;
+}
+
+static void close_fd(int *fd, const char *what)
+{
+    if (*fd >= 0 && close(*fd) != 0)
+        fprintf(stderr, "sensord: close %s: %s\n", what, strerror(errno));
+    *fd = -1;
+}
+
+static int set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL);
+
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        fprintf(stderr, "sensord: fcntl O_NONBLOCK: %s\n", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* True if /proc/device-tree/model says this is a Raspberry Pi; same check
+ * as sensors/__init__.py's on_pi(), so the C and Python sides agree about
+ * which machine is "real hardware". Any read failure means "not a Pi",
+ * same as the Python side's except OSError: return False. */
+static int on_pi(void)
+{
+    char buf[128];
+    FILE *f = fopen("/proc/device-tree/model", "r");
+    size_t n;
+
+    if (!f)
+        return 0;
+    n = fread(buf, 1, sizeof(buf) - 1, f);
+    if (n == 0 && ferror(f))
+        fprintf(stderr, "sensord: read /proc/device-tree/model: %s\n", strerror(errno));
+    if (fclose(f) != 0)
+        fprintf(stderr, "sensord: close /proc/device-tree/model: %s\n", strerror(errno));
+    buf[n] = '\0';
+    return strstr(buf, "Raspberry Pi") != NULL;
+}
+
+/* CS370_FAKE_SENSORS=1/0 overrides; anything else (unset, or any other
+ * value) falls back to on_pi(), same rule as sensors/__init__.py. */
+static int use_fake(void)
+{
+    const char *env = getenv("CS370_FAKE_SENSORS");
+
+    if (env && strcmp(env, "1") == 0)
+        return 1;
+    if (env && strcmp(env, "0") == 0)
+        return 0;
+    return !on_pi();
+}
+
+/* ------------------------------------------------------------------------
+ * 3. Signals
+ * ---------------------------------------------------------------------- */
+
+static void on_signal(int sig)
+{
+    int e = errno;
+    unsigned char b = (unsigned char)sig;
+
+    if (write(sig_pipe[1], &b, 1) < 0) {
+        /* pipe full: a wakeup is already pending */
+    }
+    errno = e;
+}
+
+/* ------------------------------------------------------------------------
+ * 4. Fake generator
+ * ---------------------------------------------------------------------- */
+
+static double frand(double lo, double hi)
+{
+    return lo + (hi - lo) * ((double)rand() / (double)RAND_MAX);
+}
+
+/* Moves value by a small random step, staying inside [lo, hi]; same idea as
+ * sensors/fake.py's _drift(), so the fake DHT reading moves slowly like a
+ * real room instead of jumping around. */
+static double drift(double value, double max_step, double lo, double hi)
+{
+    double v = value + frand(-max_step, max_step);
+
+    if (v < lo)
+        v = lo;
+    if (v > hi)
+        v = hi;
+    return v;
+}
+
+/* Bright around midday, dark at night, plus a little sensor noise; same
+ * curve as sensors/fake.py's _daylight_lux(), evaluated in C so sensord
+ * needs no Python. Always finite and >= 0, as cs370_record_valid() requires. */
+static double fake_lux(uint32_t wall)
+{
+    time_t t = (time_t)wall;
+    struct tm tmv;
+    double hour, daylight;
+
+    /* A failure would leave tmv uninitialized; fall back to midday rather
+     * than compute from garbage. Not logged: it would fire at the sample
+     * rate (up to 2 Hz), and this is effectively unreachable (a valid
+     * time_t with no usable timezone data). */
+    hour = localtime_r(&t, &tmv) != NULL ? tmv.tm_hour + tmv.tm_min / 60.0 : 12.0;
+    daylight = sin((hour - 6.0) / 12.0 * FAKE_PI);
+    if (daylight < 0.0)
+        daylight = 0.0;
+    return daylight * FAKE_LUX_MAX + frand(0.0, FAKE_LUX_NOISE_MAX);
+}
+
+/* Fills r with a sealed fake record for s->src, zero-filled per record.h's
+ * rules (only the fields that apply to this source are nonzero). */
+static void fake_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
+{
+    memset(r, 0, sizeof(*r));
+    r->mono_ns = mono;
+    r->seq = s->seq;
+    r->wall_s = wall;
+    r->source = (uint8_t)s->src->id;
+    r->flags = CS370_FLAG_FAKE;
+    if (s->src->id == CS370_SOURCE_DHT) {
+        s->fake_temp_c = drift(s->fake_temp_c, FAKE_TEMP_STEP_C, FAKE_TEMP_LO_C, FAKE_TEMP_HI_C);
+        s->fake_rh = drift(s->fake_rh, FAKE_RH_STEP_PCT, FAKE_RH_LO_PCT, FAKE_RH_HI_PCT);
+        r->temp_c = (int16_t)lround(s->fake_temp_c * RECORD_TENTHS);
+        r->rh = (uint16_t)lround(s->fake_rh * RECORD_TENTHS);
+    } else {
+        r->lux = (float)fake_lux(wall);
+    }
+    cs370_record_seal(r);
+}
+
+/* ------------------------------------------------------------------------
+ * 5. Status logging
+ * ---------------------------------------------------------------------- */
+
+/* Logs the drop total, at most once per DROP_LOG_NS unless forced. Does
+ * nothing when the total has not changed since the last line. Same
+ * debounce as the hub's log_drops(): the first drop after a quiet period is
+ * logged at once, and "force" is used on reconnect so the final total is
+ * always reported. */
+static void log_drops(struct sensord *s, uint64_t now, int force)
+{
+    if (s->dropped == s->logged_dropped)
+        return;
+    if (!force && s->logged_dropped && now - s->last_drop_log_ns < DROP_LOG_NS)
+        return;
+    fprintf(stderr, "sensord %s hub lost, dropped=%" PRIu64 "\n", s->src->name, s->dropped);
+    s->logged_dropped = s->dropped;
+    s->last_drop_log_ns = now;
+}
+
+static void heartbeat(struct sensord *s, uint64_t now)
+{
+    fprintf(stderr, "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=1\n",
+            s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down");
+    s->next_heartbeat_ns = now + HEARTBEAT_NS;
+}
+
+/* Drains the signal pipe. Returns 1 if a stop signal arrived. */
+static int handle_signals(struct sensord *s, uint64_t now)
+{
+    unsigned char sigs[16];
+    ssize_t n;
+    int stop = 0;
+
+    while ((n = read(sig_pipe[0], sigs, sizeof(sigs))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (sigs[i] == SIGUSR1) {
+                heartbeat(s, now);
+            } else {
+                fprintf(stderr, "sensord %s stopping on signal %d\n", s->src->name, sigs[i]);
+                stop = 1;
+            }
+        }
+    }
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        fprintf(stderr, "sensord: read signal pipe: %s\n", strerror(errno));
+    return stop;
+}
+
+/* ------------------------------------------------------------------------
+ * 6. Hub link: connect, retry with backoff, sample delivery
+ * ---------------------------------------------------------------------- */
+
+/* The hub connection is gone (closed, send/recv error, or its socket is
+ * full and we do not buffer). Closes it and arms the backoff timer; a
+ * sample taken before the next successful connect is dropped and counted
+ * by take_sample(), which also logs it via log_drops(). */
+static void hub_lost(struct sensord *s, uint64_t now)
+{
+    uint32_t d;
+
+    close_fd(&s->hub_fd, "hub");
+    d = cs370_backoff_next(&s->backoff);
+    s->next_connect_ns = now + d * NS_PER_MS;
+}
+
+/* One connect attempt to hub.sock. On success, makes the fd non-blocking,
+ * resets the backoff, and flushes any pending drop total so the count is
+ * reported before fresh samples start flowing again. */
+static void try_connect(struct sensord *s, uint64_t now)
+{
+    int fd = cs370_connect(s->hub_path);
+
+    if (fd < 0) {
+        uint32_t d = cs370_backoff_next(&s->backoff);
+        s->next_connect_ns = now + d * NS_PER_MS;
+        return; /* cs370_connect already logged anything unexpected */
+    }
+    if (set_nonblock(fd) != 0) {
+        close_fd(&fd, "hub");
+        s->next_connect_ns = now + cs370_backoff_next(&s->backoff) * NS_PER_MS;
+        return;
+    }
+    s->hub_fd = fd;
+    cs370_backoff_reset(&s->backoff);
+    fprintf(stderr, "sensord %s hub connected\n", s->src->name);
+    log_drops(s, now, 1);
+}
+
+/* The hub never sends sensord anything; POLLIN here means it closed (recv
+ * == 0) or something went wrong. A real or oversized message is logged and
+ * ignored rather than treated as a loss, since the connection itself is
+ * still fine. */
+static void handle_hub_readable(struct sensord *s, uint64_t now)
+{
+    struct cs370_record junk;
+    int n = cs370_recv_record(s->hub_fd, &junk);
+
+    if (n == 1) {
+        fprintf(stderr, "sensord %s hub sent unexpected data, ignored\n", s->src->name);
+        return;
+    }
+    if (n == 0) {
+        hub_lost(s, now);
+        return;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return;
+    if (errno == EMSGSIZE) {
+        fprintf(stderr, "sensord %s hub sent unexpected data, ignored\n", s->src->name);
+        return;
+    }
+    hub_lost(s, now);
+}
+
+/* Takes one sample and either delivers it or drops it. seq always advances,
+ * even on a drop, so the gap is visible once the hub is back (DESIGN.md).
+ * sensord never buffers: not connected, or EAGAIN/EWOULDBLOCK (the hub's
+ * socket is full), both count as a drop rather than holding the record.
+ * EINTR just retries the same send. Any other send error means the hub
+ * connection itself is gone. */
+static void take_sample(struct sensord *s, uint64_t now)
+{
+    struct cs370_record r;
+
+    fake_sample(s, &r, now, wall_s());
+    s->seq++;
+
+    if (s->hub_fd < 0) {
+        s->dropped++;
+        log_drops(s, now, 0);
+        return;
+    }
+    for (;;) {
+        if (cs370_send_record(s->hub_fd, &r) == 0) {
+            s->sent++;
+            return;
+        }
+        if (errno == EINTR)
+            continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            s->dropped++;
+            log_drops(s, now, 0);
+            return;
+        }
+        s->dropped++;
+        hub_lost(s, now);
+        log_drops(s, now, 0);
+        return;
+    }
+}
+
+/* Takes the sample(s) due by now. Normally that is at most one: the next
+ * one is simply rescheduled a period ahead. But if the process stalled
+ * (SIGSTOP, a scheduling or load spike) for more than a full period, do not
+ * burst out a backlog of samples that would all carry the same mono_ns (and
+ * inflate `dropped` while the hub happens to be down): take exactly one
+ * sample now and resynchronize the schedule to it, so the stall costs one
+ * sample's worth of gap, not a flood. */
+static void take_due_samples(struct sensord *s, uint64_t now)
+{
+    if (now < s->next_sample_ns)
+        return;
+    if (now - s->next_sample_ns >= s->src->period_ns)
+        s->next_sample_ns = now;
+    take_sample(s, now);
+    s->next_sample_ns += s->src->period_ns;
+}
+
+/* ------------------------------------------------------------------------
+ * 7. Poll loop
+ * ---------------------------------------------------------------------- */
+
+/* How long poll() may sleep, in ms (rounded up so a timer is never early):
+ * until the next sample, heartbeat, or (while the hub is down) reconnect
+ * attempt, whichever comes first. 0 if a timer is already due. */
+static int poll_timeout_ms(const struct sensord *s, uint64_t now)
+{
+    uint64_t next = s->next_sample_ns < s->next_heartbeat_ns ? s->next_sample_ns
+                                                              : s->next_heartbeat_ns;
+
+    if (s->hub_fd < 0 && s->next_connect_ns < next)
+        next = s->next_connect_ns;
+    if (next <= now)
+        return 0;
+    uint64_t ms = (next - now + NS_PER_MS - 1) / NS_PER_MS;
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+
+/* Serves until a stop signal (returns 0) or a poll failure (returns 1).
+ * Each round: poll, then signals (stop breaks out), hub events, due
+ * samples, the hub reconnect timer, the heartbeat timer. A poll()
+ * interrupted by a signal (EINTR) simply starts the round again. */
+static int sensord_run(struct sensord *s)
+{
+    struct pollfd pfd[POLL_MAX];
+    uint64_t now;
+
+    fprintf(stderr, "sensord %s start hub=%s fake=1\n", s->src->name, s->hub_path);
+    now = now_ns();
+    s->next_sample_ns = now;
+    heartbeat(s, now);
+    try_connect(s, now);
+
+    for (;;) {
+        nfds_t nfds = s->hub_fd >= 0 ? SLOT_HUB + 1 : SLOT_HUB;
+
+        pfd[SLOT_SIG] = (struct pollfd){.fd = sig_pipe[0], .events = POLLIN};
+        if (nfds > SLOT_HUB)
+            pfd[SLOT_HUB] = (struct pollfd){.fd = s->hub_fd, .events = POLLIN};
+        int rc = poll(pfd, nfds, poll_timeout_ms(s, now_ns()));
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "sensord: poll: %s\n", strerror(errno));
+            return 1;
+        }
+        now = now_ns();
+
+        if ((pfd[SLOT_SIG].revents & POLLIN) && handle_signals(s, now))
+            break;
+        if (nfds > SLOT_HUB && pfd[SLOT_HUB].revents)
+            handle_hub_readable(s, now);
+        take_due_samples(s, now);
+        if (s->hub_fd < 0 && now >= s->next_connect_ns)
+            try_connect(s, now);
+        if (now >= s->next_heartbeat_ns)
+            heartbeat(s, now);
+    }
+
+    return 0;
+}
+
+/* ------------------------------------------------------------------------
+ * 8. Lifecycle
+ * ---------------------------------------------------------------------- */
+
+/* Puts s in its start state (hub_fd -1, backoff at its minimum, fake state
+ * at a plausible mid-range) and resolves hub.sock's path. Returns 0, or -1
+ * if the run dir is unusable (cs370_run_dir logs why). Opens no fds, so
+ * shutdown is safe after a failure. */
+static int sensord_init(struct sensord *s, const struct source_cfg *src)
+{
+    char dir[PATH_MAX];
+
+    s->src = src;
+    s->hub_fd = -1;
+    s->seq = 0;
+    s->sent = 0;
+    s->dropped = 0;
+    s->logged_dropped = 0;
+    s->last_drop_log_ns = 0;
+    s->fake_temp_c = FAKE_TEMP_START_C;
+    s->fake_rh = FAKE_RH_START_PCT;
+    cs370_backoff_reset(&s->backoff);
+
+    if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
+        cs370_sock_path(s->hub_path, sizeof(s->hub_path), dir, CS370_HUB_SOCK) != 0)
+        return -1;
+    return 0;
+}
+
+static int install_signals(void)
+{
+    struct sigaction sa;
+
+    if (pipe2(sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        fprintf(stderr, "sensord: pipe2: %s\n", strerror(errno));
+        return -1;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGTERM, &sa, NULL) != 0 || sigaction(SIGINT, &sa, NULL) != 0 ||
+        sigaction(SIGUSR1, &sa, NULL) != 0) {
+        fprintf(stderr, "sensord: sigaction: %s\n", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Releases everything: hub connection, signal pipe. Safe on a partly started
+ * sensord because unset fds are -1. Logs the exit status last. */
+static void sensord_shutdown(struct sensord *s, int status)
+{
+    close_fd(&s->hub_fd, "hub");
+    close_fd(&sig_pipe[0], "signal pipe");
+    close_fd(&sig_pipe[1], "signal pipe");
+    fprintf(stderr, "sensord %s exit status=%d sent=%" PRIu64 " dropped=%" PRIu64 "\n",
+            s->src->name, status, s->sent, s->dropped);
+}
+
+static const struct source_cfg *parse_args(int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <dht|light>\n", argc > 0 ? argv[0] : "sensord");
+        return NULL;
+    }
+    for (size_t i = 0; i < sizeof(SOURCES) / sizeof(SOURCES[0]); i++) {
+        if (strcmp(argv[1], SOURCES[i].name) == 0)
+            return &SOURCES[i];
+    }
+    fprintf(stderr, "usage: %s <dht|light>\n", argv[0]);
+    return NULL;
+}
+
+/* parse args -> fake/real decision -> init -> signals -> serve -> shutdown;
+ * cleanup runs on every path once s is initialized. */
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "dht") != 0 && strcmp(argv[1], "light") != 0)) {
-        fprintf(stderr, "usage: %s <dht|light>\n", argc > 0 ? argv[0] : "sensord");
+    struct sensord *s = &sensord;
+    const struct source_cfg *src = parse_args(argc, argv);
+    int status = 1;
+
+    if (!src)
         return 2;
+    if (!use_fake()) {
+        fprintf(stderr, "sensord %s: hardware not implemented yet\n", src->name);
+        return 1;
     }
-    fprintf(stderr, "sensord %s: not implemented yet\n", argv[1]);
-    return 0;
+    srand((unsigned)(time(NULL) ^ (long)getpid()));
+
+    if (sensord_init(s, src) != 0 || install_signals() != 0)
+        goto out;
+    status = sensord_run(s);
+
+out:
+    sensord_shutdown(s, status);
+    return status;
 }

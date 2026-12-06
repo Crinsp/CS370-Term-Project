@@ -2,6 +2,7 @@
 CC      ?= cc
 OPT     ?= -O2 -g
 CFLAGS  := $(OPT) -std=c17 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -Isrc/common
+LDLIBS  :=
 BUILD   := build
 
 COMMON  := src/common/crc32.c src/common/ipc.c
@@ -9,7 +10,7 @@ HEADERS := $(wildcard src/common/*.h)
 BINS    := $(BUILD)/sensord $(BUILD)/hub $(BUILD)/store $(BUILD)/supervisor
 TESTS   := $(BUILD)/test_crc32 $(BUILD)/test_record $(BUILD)/test_ipc \
            $(BUILD)/test_hub_queue $(BUILD)/test_hub $(BUILD)/test_seglog \
-           $(BUILD)/test_store
+           $(BUILD)/test_store $(BUILD)/test_sensord
 
 .PHONY: all test asan clean
 
@@ -28,12 +29,18 @@ $(BUILD)/test_seglog: CFLAGS += -Isrc/store
 # test_store runs the real store binary.
 $(BUILD)/test_store: src/store/seglog.h $(BUILD)/store
 $(BUILD)/test_store: CFLAGS += -Isrc/store -DSTORE_BIN='"$(BUILD)/store"'
+# sensord's fake generator needs libm (sin, lround).
+$(BUILD)/sensord: LDLIBS += -lm
+$(BUILD)/test_sensord: LDLIBS += -lm
+# test_sensord runs the real sensord binary.
+$(BUILD)/test_sensord: $(BUILD)/sensord
+$(BUILD)/test_sensord: CFLAGS += -DSENSORD_BIN='"$(BUILD)/sensord"'
 
 $(BUILD)/%: src/%/main.c $(COMMON) $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(BUILD)/test_%: tests/c/test_%.c $(COMMON) $(HEADERS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 $(BUILD):
 	mkdir -p $@
