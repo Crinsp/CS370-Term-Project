@@ -142,6 +142,41 @@ DHT11 (2026-10-28): before the change `/boot/firmware/config.txt` had no `dht11`
 | Fault injection | `kill -9` each child, unplug each sensor 10 min, power cut mid-write | each row in section 3 produces its log line and recovers |
 | Durability | cut power at random during writes, repeat M times | zero corrupt records read back; loss window within 5 s |
 
+### Results (2026-12-06)
+
+Durability (issue #34): three runs on the Pi via `scripts/durability_cycle.sh`
+(forces an unclean reboot through `/proc/sysrq-trigger`) and
+`scripts/durability_measure.py` (measures the loss window and corrupt-record
+count on the next boot). Raw evidence under `docs/evidence/`:
+
+- `2026-12-06-durability-5cycle-run.csv` — 5 cycles, fixed 20 s interval
+  between cuts (early validation run). Loss window 2-5 s, 0 corrupt records.
+- `2026-12-06-durability-10cycle-fixed-interval-run.csv` — 10 cycles, fixed
+  20 s interval. Loss window 1-3 s, 0 corrupt records. Not the authoritative
+  run: a fixed 20 s is an exact multiple of both sensors' write periods
+  (0.5 s light, 2 s DHT, `src/sensord/main.c`), so every cut landed at close
+  to the same phase of the write cycle — not the "at random" #34 asks for.
+- `2026-12-06-durability-10cycle-randomized-run-partial-cycle0-lost.csv` — a
+  10-cycle attempt with cut timing randomized 5-35 s to fix the above.
+  Cycle 0's result row was lost to a separate bug: `results.csv` was
+  extended with a plain `>>` append, raced by the same unclean power cut it
+  was measuring, which left the row as a block of NUL bytes. Kept as
+  evidence of that bug, not of the durability mechanism; fixed by rewriting
+  `results.csv` atomically (temp file + fsync + rename + directory fsync)
+  every cycle instead of appending.
+- `2026-12-06-durability-10cycle-randomized-run.csv` — the corrected run,
+  same randomized 5-35 s cut timing, with the append fix above and with the
+  loss window computed on `CLOCK_MONOTONIC` instead of wall-clock seconds
+  (this Pi has no RTC, and `systemd-timesyncd` steps the wall clock during
+  some boots, which would silently inflate a wall-clock-based measurement).
+  **10/10 cycles, 0 corrupt records, loss window 0.000-4.905 s** — within
+  the 5 s target in every cycle.
+
+The randomized run is the authoritative measurement, since it is the one
+that actually cuts power at random during writes as specified: **loss
+window 0.000-4.905 s, 0 corrupt records (25/25 cycles clean across all
+three runs)**, meeting both targets in this row.
+
 ## 7. Ownership and AI-use plan
 
 Contributions so far: Gerritt set up the repo, the deploy and test scaffolding, the dummy/fake sensor code, and wired and configured the sensors on the Pi. Zoe drove the project design, including choosing the two-sensor idea, and wrote the README contributions.
