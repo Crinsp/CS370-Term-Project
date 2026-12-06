@@ -1,0 +1,11 @@
+[Unit]
+Description=cs370 durability test (#34): one boot-time measurement cycle
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/home/gerritt/work/cs370-term-project/scripts/durability_cycle.sh
+
+[Install]
+WantedBy=multi-user.target

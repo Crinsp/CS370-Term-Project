@@ -1,0 +1,12 @@
+[Unit]
+Description=cs370 store (segment log, docs/DESIGN.md section 4)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/home/gerritt/work/cs370-term-project/build/store
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
