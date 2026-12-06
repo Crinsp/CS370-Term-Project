@@ -1,15 +1,15 @@
 /*
  * sensord <dht|light>: samples one source at its design rate and forwards
  * sealed records to the hub on $CS370_RUN_DIR/hub.sock (docs/DESIGN.md
- * section 1, IPC contract). This change covers only the fake path, so the
- * whole pipeline runs on a PC before any hardware code exists; a real
- * sensor backend arrives in a later change.
+ * section 1, IPC contract).
  *
  * Fake vs. real: CS370_FAKE_SENSORS=1/0 overrides; otherwise fake unless
  * /proc/device-tree/model says this is a Raspberry Pi (same rule as
  * sensors/__init__.py's get_sensors(), so a dev machine and the Pi agree).
- * Real is not implemented yet: it logs and exits 1, the same shape as a
- * missing dht11 overlay in the failure-mode table.
+ * dht's real backend reads the kernel's dht11 IIO driver through sysfs
+ * (dht_iio.c, docs/DESIGN.md section 5); light's real backend is not
+ * implemented yet and logs and exits 1, the same shape as a missing dht11
+ * overlay in the failure-mode table.
  *
  * sensord does not buffer. While the hub is down, or its socket is full,
  * every sample is dropped and counted (never held for later); seq still
@@ -30,7 +30,7 @@
  * (or on real hardware, not implemented yet), 2 on a bad command line.
  *
  * File layout (each section only uses what is defined above it):
- *   1. constants and types   4. fake generator         7. poll loop
+ *   1. constants and types   4. fake/real generators   7. poll loop
  *   2. small utilities       5. status logging         8. lifecycle and main()
  *   3. signals                6. hub link
  */
@@ -48,6 +48,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "dht_iio.h"
 #include "ipc.h"
 #include "record.h"
 
@@ -59,6 +60,7 @@
 #define NS_PER_S     1000000000ull
 #define HEARTBEAT_NS (30ull * NS_PER_S) /* CLAUDE.md: heartbeat within 60 s */
 #define DROP_LOG_NS  (10ull * NS_PER_S) /* at most one drop line per 10 s */
+#define DHT_PERIOD_NS (2ull * NS_PER_S) /* 0.5 Hz, docs/DESIGN.md */
 #define FAKE_PI      3.14159265358979323846
 
 /* Fake generator bounds (docs/DESIGN.md's SUSPECT ranges give plenty of
@@ -78,6 +80,25 @@
 /* record.h stores temp_c/rh as degC/%RH x10. */
 #define RECORD_TENTHS 10.0
 
+/* Real DHT11 SUSPECT bounds (docs/DESIGN.md section 4), in record.h's x10
+ * units: implausible absolute value, or too large a jump from the
+ * previous sample. */
+#define DHT_SUSPECT_TEMP_LO_X10     0   /* 0 degC */
+#define DHT_SUSPECT_TEMP_HI_X10   500   /* 50 degC */
+#define DHT_SUSPECT_RH_LO_X10     200   /* 20 %RH */
+#define DHT_SUSPECT_RH_HI_X10     900   /* 90 %RH */
+#define DHT_SUSPECT_TEMP_STEP_X10  50   /* 5 degC */
+#define DHT_SUSPECT_RH_STEP_X10   200   /* 20 %RH */
+
+/* After this many consecutive misses, forget the last-known reading
+ * rather than compare the next good one against it: a real change across
+ * a long outage would otherwise get flagged SUSPECT by the rate-of-change
+ * check for no reason, right when the data finally starts flowing again.
+ * Expressed in sample periods from DESIGN.md's 60 s DEAD threshold over
+ * DHT_PERIOD_NS, so the two can't quietly drift apart. CS370_DHT_MISS_FORGET
+ * overrides it for tests. */
+#define DHT_MISS_FORGET_DEFAULT ((uint32_t)(60ull * NS_PER_S / DHT_PERIOD_NS))
+
 enum { SLOT_SIG, SLOT_HUB, POLL_MAX };
 
 /* One process samples exactly one source, at that source's design rate. */
@@ -88,7 +109,7 @@ struct source_cfg {
 };
 
 static const struct source_cfg SOURCES[] = {
-    {"dht", CS370_SOURCE_DHT, 2 * NS_PER_S},      /* 0.5 Hz */
+    {"dht", CS370_SOURCE_DHT, DHT_PERIOD_NS},     /* 0.5 Hz */
     {"light", CS370_SOURCE_LIGHT, NS_PER_S / 2},  /* 2 Hz */
 };
 
@@ -96,6 +117,7 @@ static const struct source_cfg SOURCES[] = {
  * exists without tracking how far startup got. */
 struct sensord {
     const struct source_cfg *src;
+    int fake;                   /* 1: fake_sample(); 0: a real backend (dht_real_sample()) */
     int hub_fd;                 /* connection to hub.sock (non-blocking), or -1 */
     struct cs370_backoff backoff;
     uint64_t next_connect_ns;   /* earliest next hub connect attempt (monotonic) */
@@ -108,6 +130,12 @@ struct sensord {
     uint32_t seq;               /* per-source sequence number */
     double fake_temp_c;         /* DHT fake state: drifts slowly like a real room */
     double fake_rh;
+    char dht_dir[PATH_MAX];     /* real DHT: the iio device dir dht_iio_find() found */
+    uint32_t dht_miss_streak;   /* real DHT: consecutive failed reads */
+    uint32_t dht_miss_forget;   /* real DHT: streak length that forgets have_last_dht */
+    int have_last_dht;          /* real DHT: 1 once last_temp_c/last_rh hold a reading */
+    int16_t last_temp_c;        /* real DHT: previous sample, for the rate-of-change check */
+    uint16_t last_rh;
     char hub_path[PATH_MAX];
 };
 
@@ -197,6 +225,49 @@ static int use_fake(void)
     return !on_pi();
 }
 
+/* $CS370_DHT_IIO_BASE, or the kernel's real sysfs path; the override lets
+ * a test point dht_iio_find()/dht_iio_read() at a fake tree instead of
+ * real hardware. */
+static const char *dht_iio_base(void)
+{
+    const char *env = getenv("CS370_DHT_IIO_BASE");
+
+    return (env && *env) ? env : DHT_IIO_DEFAULT_BASE;
+}
+
+/* Parses env as a decimal in [1, max] into *out; unset, empty, zero,
+ * malformed or over max logs a warning and leaves *out at the default
+ * (same pattern as store's CS370_SEGLOG_MAX_BYTES/CS370_RETENTION_DAYS
+ * overrides). */
+static void env_override_u32(const char *env_name, uint32_t max, uint32_t *out)
+{
+    const char *env = getenv(env_name);
+    unsigned long v;
+    char *end;
+
+    if (!env || !*env)
+        return;
+    errno = 0;
+    v = strtoul(env, &end, 10);
+    if (errno != 0 || *end != '\0' || v == 0 || v > max) {
+        fprintf(stderr, "sensord: %s=%s is not a number from 1 to %" PRIu32 ", using the default\n",
+                env_name, env, max);
+        return;
+    }
+    *out = (uint32_t)v;
+}
+
+/* How many consecutive DHT misses forget the last-known reading;
+ * CS370_DHT_MISS_FORGET overrides DHT_MISS_FORGET_DEFAULT so a test does
+ * not need to wait out a real ~60 s outage. */
+static uint32_t dht_miss_forget_streak(void)
+{
+    uint32_t v = DHT_MISS_FORGET_DEFAULT;
+
+    env_override_u32("CS370_DHT_MISS_FORGET", 100000u, &v);
+    return v;
+}
+
 /* ------------------------------------------------------------------------
  * 3. Signals
  * ---------------------------------------------------------------------- */
@@ -213,7 +284,7 @@ static void on_signal(int sig)
 }
 
 /* ------------------------------------------------------------------------
- * 4. Fake generator
+ * 4. Fake/real generators
  * ---------------------------------------------------------------------- */
 
 static double frand(double lo, double hi)
@@ -276,6 +347,83 @@ static void fake_sample(struct sensord *s, struct cs370_record *r, uint64_t mono
     cs370_record_seal(r);
 }
 
+/* 1 if temp_c/rh are implausible on their own, or jumped too far from the
+ * previous sample (docs/DESIGN.md section 4); 0 otherwise. The rate-of-
+ * change half is skipped until a first reading establishes a previous
+ * value to compare against. */
+static int dht_suspect(const struct sensord *s, int16_t temp_c, uint16_t rh)
+{
+    if (temp_c < DHT_SUSPECT_TEMP_LO_X10 || temp_c > DHT_SUSPECT_TEMP_HI_X10)
+        return 1;
+    if (rh < DHT_SUSPECT_RH_LO_X10 || rh > DHT_SUSPECT_RH_HI_X10)
+        return 1;
+    if (s->have_last_dht) {
+        int32_t dtemp = (int32_t)temp_c - (int32_t)s->last_temp_c;
+        int32_t drh = (int32_t)rh - (int32_t)s->last_rh;
+
+        if (dtemp > DHT_SUSPECT_TEMP_STEP_X10 || dtemp < -DHT_SUSPECT_TEMP_STEP_X10)
+            return 1;
+        if (drh > DHT_SUSPECT_RH_STEP_X10 || drh < -DHT_SUSPECT_RH_STEP_X10)
+            return 1;
+    }
+    return 0;
+}
+
+/* Fills r with one real DHT11 reading via dht_iio_read(), zero-filled per
+ * record.h's rules. A failed read becomes a MISSING record (CLAUDE.md:
+ * never a zero reading standing in for "no reading") and is counted and
+ * logged as a consecutive-miss streak, reset by the next good read; the
+ * streak, not a flat per-call line, is what the dashboard and the log
+ * both need (DESIGN.md's failure-mode table: `dht miss n=<consecutive>`),
+ * with dht_iio_read()'s errno appended for field debugging. Past
+ * dht_miss_forget consecutive misses, have_last_dht is cleared: a real
+ * change across a long outage must not come back flagged SUSPECT just
+ * because it is compared against a reading from before the gap. A
+ * successful read updates the last-known values unconditionally (used by
+ * dht_suspect()'s rate-of-change check on the next call), whether or not
+ * this one was itself SUSPECT.
+ *
+ * dht_iio_read() is a blocking sysfs read, called here from inside the
+ * daemon's poll loop: the kernel dht11 driver can take tens of ms to
+ * answer, which delays SIGTERM handling and hub servicing by about that
+ * much. Acceptable at the DHT's 2 s period; not something a 2 Hz source
+ * sharing this code path could get away with. */
+static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
+{
+    int16_t temp_c;
+    uint16_t rh;
+
+    memset(r, 0, sizeof(*r));
+    r->mono_ns = mono;
+    r->seq = s->seq;
+    r->wall_s = wall;
+    r->source = CS370_SOURCE_DHT;
+
+    if (dht_iio_read(s->dht_dir, &temp_c, &rh) != 0) {
+        int e = errno;
+
+        r->flags = CS370_FLAG_MISSING;
+        s->dht_miss_streak++;
+        fprintf(stderr, "dht miss n=%" PRIu32 " errno=%d (%s)\n", s->dht_miss_streak, e,
+                strerror(e));
+        if (s->dht_miss_streak >= s->dht_miss_forget)
+            s->have_last_dht = 0;
+        cs370_record_seal(r);
+        return;
+    }
+    if (s->dht_miss_streak > 0)
+        fprintf(stderr, "dht recovered after n=%" PRIu32 " misses\n", s->dht_miss_streak);
+    s->dht_miss_streak = 0;
+    r->temp_c = temp_c;
+    r->rh = rh;
+    if (dht_suspect(s, temp_c, rh))
+        r->flags |= CS370_FLAG_SUSPECT;
+    s->have_last_dht = 1;
+    s->last_temp_c = temp_c;
+    s->last_rh = rh;
+    cs370_record_seal(r);
+}
+
 /* ------------------------------------------------------------------------
  * 5. Status logging
  * ---------------------------------------------------------------------- */
@@ -298,8 +446,8 @@ static void log_drops(struct sensord *s, uint64_t now, int force)
 
 static void heartbeat(struct sensord *s, uint64_t now)
 {
-    fprintf(stderr, "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=1\n",
-            s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down");
+    fprintf(stderr, "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=%d\n",
+            s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down", s->fake);
     s->next_heartbeat_ns = now + HEARTBEAT_NS;
 }
 
@@ -401,7 +549,10 @@ static void take_sample(struct sensord *s, uint64_t now)
 {
     struct cs370_record r;
 
-    fake_sample(s, &r, now, wall_s());
+    if (s->fake)
+        fake_sample(s, &r, now, wall_s());
+    else
+        dht_real_sample(s, &r, now, wall_s());
     s->seq++;
 
     if (s->hub_fd < 0) {
@@ -474,7 +625,7 @@ static int sensord_run(struct sensord *s)
     struct pollfd pfd[POLL_MAX];
     uint64_t now;
 
-    fprintf(stderr, "sensord %s start hub=%s fake=1\n", s->src->name, s->hub_path);
+    fprintf(stderr, "sensord %s start hub=%s fake=%d\n", s->src->name, s->hub_path, s->fake);
     now = now_ns();
     s->next_sample_ns = now;
     heartbeat(s, now);
@@ -514,14 +665,19 @@ static int sensord_run(struct sensord *s)
  * ---------------------------------------------------------------------- */
 
 /* Puts s in its start state (hub_fd -1, backoff at its minimum, fake state
- * at a plausible mid-range) and resolves hub.sock's path. Returns 0, or -1
- * if the run dir is unusable (cs370_run_dir logs why). Opens no fds, so
- * shutdown is safe after a failure. */
-static int sensord_init(struct sensord *s, const struct source_cfg *src)
+ * at a plausible mid-range) and resolves hub.sock's path. When fake is 0
+ * (real dht), also runs dht_iio_find(): no matching device is a startup
+ * failure (CLAUDE.md: a dead/missing sensor is reported, not papered
+ * over), logged here with the exact line DESIGN.md's failure-mode table
+ * gives for it. Returns 0, or -1 on any of the above (each case already
+ * logged by the failing call). Opens no fds, so shutdown is safe after a
+ * failure. */
+static int sensord_init(struct sensord *s, const struct source_cfg *src, int fake)
 {
     char dir[PATH_MAX];
 
     s->src = src;
+    s->fake = fake;
     s->hub_fd = -1;
     s->seq = 0;
     s->sent = 0;
@@ -530,11 +686,25 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src)
     s->last_drop_log_ns = 0;
     s->fake_temp_c = FAKE_TEMP_START_C;
     s->fake_rh = FAKE_RH_START_PCT;
+    s->dht_dir[0] = '\0';
+    s->dht_miss_streak = 0;
+    s->dht_miss_forget = dht_miss_forget_streak();
+    s->have_last_dht = 0;
     cs370_backoff_reset(&s->backoff);
 
     if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
         cs370_sock_path(s->hub_path, sizeof(s->hub_path), dir, CS370_HUB_SOCK) != 0)
         return -1;
+
+    if (!fake && dht_iio_find(s->dht_dir, sizeof(s->dht_dir), dht_iio_base()) != 0) {
+        int e = errno;
+
+        /* Fixed prefix for DESIGN.md's failure-mode table; errno
+         * appended so a permissions problem or a mid-scan readdir()
+         * error isn't indistinguishable from a plain missing overlay. */
+        fprintf(stderr, "sensord dht no iio device errno=%d (%s)\n", e, strerror(e));
+        return -1;
+    }
     return 0;
 }
 
@@ -583,22 +753,26 @@ static const struct source_cfg *parse_args(int argc, char **argv)
 }
 
 /* parse args -> fake/real decision -> init -> signals -> serve -> shutdown;
- * cleanup runs on every path once s is initialized. */
+ * cleanup runs on every path once s is initialized. Only dht has a real
+ * backend (dht_iio.c); light's real path is not implemented yet, the same
+ * shape as a missing dht11 overlay in the failure-mode table. */
 int main(int argc, char **argv)
 {
     struct sensord *s = &sensord;
     const struct source_cfg *src = parse_args(argc, argv);
     int status = 1;
+    int fake;
 
     if (!src)
         return 2;
-    if (!use_fake()) {
+    fake = use_fake();
+    if (!fake && src->id != CS370_SOURCE_DHT) {
         fprintf(stderr, "sensord %s: hardware not implemented yet\n", src->name);
         return 1;
     }
     srand((unsigned)(time(NULL) ^ (long)getpid()));
 
-    if (sensord_init(s, src) != 0 || install_signals() != 0)
+    if (sensord_init(s, src, fake) != 0 || install_signals() != 0)
         goto out;
     status = sensord_run(s);
 

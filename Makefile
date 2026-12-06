@@ -10,7 +10,7 @@ HEADERS := $(wildcard src/common/*.h)
 BINS    := $(BUILD)/sensord $(BUILD)/hub $(BUILD)/store $(BUILD)/supervisor
 TESTS   := $(BUILD)/test_crc32 $(BUILD)/test_record $(BUILD)/test_ipc \
            $(BUILD)/test_hub_queue $(BUILD)/test_hub $(BUILD)/test_seglog \
-           $(BUILD)/test_store $(BUILD)/test_sensord
+           $(BUILD)/test_store $(BUILD)/test_sensord $(BUILD)/test_dht_iio
 
 .PHONY: all test asan clean
 
@@ -30,11 +30,14 @@ $(BUILD)/test_seglog: CFLAGS += -Isrc/store
 $(BUILD)/test_store: src/store/seglog.h $(BUILD)/store
 $(BUILD)/test_store: CFLAGS += -Isrc/store -DSTORE_BIN='"$(BUILD)/store"'
 # sensord's fake generator needs libm (sin, lround).
+$(BUILD)/sensord: src/sensord/dht_iio.c src/sensord/dht_iio.h
 $(BUILD)/sensord: LDLIBS += -lm
 $(BUILD)/test_sensord: LDLIBS += -lm
 # test_sensord runs the real sensord binary.
 $(BUILD)/test_sensord: $(BUILD)/sensord
 $(BUILD)/test_sensord: CFLAGS += -DSENSORD_BIN='"$(BUILD)/sensord"'
+$(BUILD)/test_dht_iio: src/sensord/dht_iio.c src/sensord/dht_iio.h
+$(BUILD)/test_dht_iio: CFLAGS += -Isrc/sensord
 
 $(BUILD)/%: src/%/main.c $(COMMON) $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
