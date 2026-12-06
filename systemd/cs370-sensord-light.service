@@ -1,10 +1,14 @@
+# systemd --user unit (systemctl --user enable --now); no User= because
+# user units already run as the user who owns the --user instance. %h
+# expands to that user's home at the unit's checkout path -- each person
+# installs from their own clone, not a shared /srv/cs370 release (never
+# edit that one directly, see CLAUDE.md).
 [Unit]
 Description=cs370 sensord light (TSL2591 via raw I2C, docs/DESIGN.md section 5)
-After=default.target
 
 [Service]
 Type=simple
-ExecStart=/home/gerritt/work/cs370-term-project/build/sensord light
+ExecStart=%h/work/cs370-term-project/build/sensord light
 Restart=on-failure
 RestartSec=2
 

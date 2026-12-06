@@ -57,12 +57,52 @@ class MeasureCorruptCountingTests(unittest.TestCase):
             self.assertEqual(corrupt, 1)
             self.assertAlmostEqual(loss_window, 5.0)
 
-    def test_trailing_bytes_count_as_corrupt(self):
+    def test_trailing_bytes_on_good_header_counts_as_corrupt_after_retries_exhaust(self):
+        """A good header with a nonzero trailing tail is retried (it's
+        exactly the shape of a recovery race -- see measure()'s docstring)
+        before counting as corrupt; a static fixture never resolves, so
+        retries must exhaust and still report it."""
         data = pack_header(boot_id=1) + pack_record(mono_ns=1, seq=1) + b"\x00" * 5
         with tempfile.TemporaryDirectory() as d:
             write_segment(d, "seg-1-0.cs370", data)
-            _, corrupt = dm.measure(d, boot_id=1, cut_mono_ns=100)
+            slept = []
+            _, corrupt = dm.measure(
+                d, boot_id=1, cut_mono_ns=100, retries=3, sleep=slept.append
+            )
             self.assertEqual(corrupt, 1)
+            self.assertEqual(len(slept), 3)  # retried the full budget, not zero, not infinite
+
+    def test_trailing_bytes_resolved_before_retries_exhaust_is_not_corrupt(self):
+        """If the race resolves (the store's own recovery truncates the
+        tail) before retries run out, re-reading from disk must pick that
+        up and not count the now-stale trailing-bytes finding."""
+        data = pack_header(boot_id=1) + pack_record(mono_ns=1, seq=1)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "seg-1-0.cs370")
+            write_segment(d, "seg-1-0.cs370", data + b"\x00" * 5)
+
+            def fix_on_first_sleep(_delay):
+                with open(path, "r+b") as f:
+                    f.truncate(len(data))
+
+            _, corrupt = dm.measure(
+                d, boot_id=1, cut_mono_ns=100, retries=3, sleep=fix_on_first_sleep
+            )
+            self.assertEqual(corrupt, 0)
+
+    def test_bad_header_with_trailing_bytes_is_not_treated_as_a_race(self):
+        """Recovery never touches a segment whose header it can't even
+        recognize (seglog_recover() returns early and leaves it as found),
+        so this combination must count immediately, with no retry delay."""
+        bad_header = bytearray(pack_header(boot_id=1))
+        bad_header[0] ^= 0xFF
+        data = bytes(bad_header) + pack_record(mono_ns=1, seq=1) + b"\x00" * 5
+        with tempfile.TemporaryDirectory() as d:
+            write_segment(d, "seg-1-0.cs370", data)
+            slept = []
+            _, corrupt = dm.measure(d, boot_id=1, cut_mono_ns=100, sleep=slept.append)
+            self.assertEqual(corrupt, 2)  # bad header, and its trailing bytes
+            self.assertEqual(slept, [])  # no retry: not a recovery race
 
     def test_bad_crc_record_counts_as_corrupt(self):
         good = pack_record(mono_ns=1, seq=1)

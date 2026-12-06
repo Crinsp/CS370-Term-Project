@@ -1,0 +1,8 @@
+# docs/evidence/*-partial-cycle0-lost.csv (#34) contains real NUL bytes:
+# genuine evidence of a torn results.csv row from an unclean power cut
+# (docs/DESIGN.md section 6), not random binary garbage or an accidental
+# commit. GitHub/git will still show it as "Binary files differ" -- that
+# is expected for this file, not a sign something went wrong. -diff
+# because a byte-level diff of a row of NULs against a real row is
+# meaningless either way.
+docs/evidence/2026-12-06-durability-10cycle-randomized-run-partial-cycle0-lost.csv -diff

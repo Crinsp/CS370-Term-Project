@@ -62,6 +62,15 @@ FLAGS_MASK = FLAG_FAKE | FLAG_SUSPECT | FLAG_MISSING
 _SEG_RE = re.compile(r"^seg-(\d+)-(\d+)\.cs370$")
 
 
+def segment_boot_id(name: str) -> int | None:
+    """The boot_id encoded in a segment's filename (seg-<boot_id>-<index>.cs370),
+    or None if name isn't a segment filename at all. Public and separate from
+    _SEG_RE itself so callers outside this module (scripts/durability_measure.py)
+    have a stable name to import instead of reaching into a private regex."""
+    m = _SEG_RE.match(name)
+    return int(m.group(1)) if m else None
+
+
 @dataclass
 class SegmentHeader:
     boot_id: int

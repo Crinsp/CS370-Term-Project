@@ -18,9 +18,17 @@
 # State lives under $STATE_DIR, not in the repo: state (both counters and
 # any pending measurement), results.csv (one row per finished cycle),
 # DONE (the sentinel).
+#
+# Every tunable and path below is CS370_DURABILITY_*-overridable (default
+# unchanged) so this same script runs under tests/durability_cycle_test.sh
+# without touching the real kernel sysrq trigger, the real store data
+# directory, or waiting through real multi-second sleeps -- and so a
+# partner's checkout at a different path or username needs nothing
+# hardcoded here to begin with (REPO is self-located; DATA_DIR/STATE_DIR
+# use $HOME, not any one person's literal home directory).
 set -euo pipefail
 
-CYCLES=10
+CYCLES="${CS370_DURABILITY_CYCLES:-10}"
 # Stop condition 3 used to be a wall-clock cap (elapsed since a recorded
 # start time). This Pi has no RTC and systemd-timesyncd steps the wall
 # clock during some boots (the evidence shows it directly: cycle 1's
@@ -31,9 +39,11 @@ CYCLES=10
 # below counts actual boots instead, which a clock step can't perturb.
 #
 # 10 cycles needs 11 boots in the no-skips case (first boot just cuts, no
-# measurement yet); budget for several "no boot_id yet" skips too (each
-# consumes a boot_attempt but not a cycle). 40 is generous for either.
-MAX_BOOT_ATTEMPTS=40
+# measurement yet); budget for several "no boot_id yet" skips, and for
+# unmeasurable cycles (which consume a boot_attempt and a cycle label but
+# not a valid_cycle -- see the stop-condition-2 comment below), too. 40 is
+# generous for any of these at the default CYCLES=10.
+MAX_BOOT_ATTEMPTS="${CS370_DURABILITY_MAX_BOOT_ATTEMPTS:-40}"
 # Randomized per-cycle wait before the next cut, picked fresh each boot
 # (below). A fixed 20s is an exact multiple of both LIGHT_PERIOD_NS (0.5s)
 # and DHT_PERIOD_NS (2s, src/sensord/main.c) so every cut would land at
@@ -41,14 +51,20 @@ MAX_BOOT_ATTEMPTS=40
 # not "every 20s". 5s floor keeps most boots past the point the store has
 # created $DATA_DIR/boot_id; see the no-boot_id-yet skip below for the
 # rare case it hasn't.
-RUN_SECONDS_MIN=5
-RUN_SECONDS_MAX=35
-SETTLE_SECONDS=5                     # let the store's recovery scan finish after boot
+RUN_SECONDS_MIN="${CS370_DURABILITY_RUN_SECONDS_MIN:-5}"
+RUN_SECONDS_MAX="${CS370_DURABILITY_RUN_SECONDS_MAX:-35}"
+SETTLE_SECONDS="${CS370_DURABILITY_SETTLE_SECONDS:-5}"  # let the store's recovery scan finish after boot
+# Written right before the real sysrq-trigger write, as a failsafe for the
+# (never yet observed) case it doesn't actually reboot -- see the bottom of
+# this script. Only overridden by tests, which point SYSRQ_TRIGGER at a
+# plain file that obviously won't reboot anything, so they don't also need
+# to sit through this real-use delay.
+CUT_FAILSAFE_SLEEP_S="${CS370_DURABILITY_CUT_FAILSAFE_SLEEP_S:-5}"
+SYSRQ_TRIGGER="${CS370_DURABILITY_SYSRQ_TRIGGER:-/proc/sysrq-trigger}"
 
-GERRITT_HOME="/home/gerritt"        # Pi-specific harness: same "as the gerritt user" convention as scripts/setup-pi.sh
-REPO="$GERRITT_HOME/work/cs370-term-project"
-DATA_DIR="$GERRITT_HOME/.local/share/cs370/data"
-STATE_DIR="$GERRITT_HOME/cs370-durability-test"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA_DIR="${CS370_DATA_DIR:-$HOME/.local/share/cs370/data}"  # same env var and default the store itself uses
+STATE_DIR="${CS370_DURABILITY_STATE_DIR:-$HOME/cs370-durability-test}"
 STATE_FILE="$STATE_DIR/state"
 DONE_FILE="$STATE_DIR/DONE"
 RESULTS_FILE="$STATE_DIR/results.csv"
@@ -113,8 +129,12 @@ if [ -e "$DONE_FILE" ]; then
     exit 0
 fi
 
-# cycle=N  boot_attempt=N  pending_cut_ts=  pending_cut_mono_ns=  pending_boot_id=  pending_run_seconds=
+# cycle=N (attempt label, every pending cut gets the next one, measured or
+# not) valid_cycles=N (successfully measured cycles -- gates stopping)
+# boot_attempt=N  pending_cut_ts=  pending_cut_mono_ns=  pending_boot_id=
+# pending_run_seconds=
 cycle=0
+valid_cycles=0
 boot_attempt=0
 pending_cut_ts=""
 pending_cut_mono_ns=""
@@ -131,6 +151,7 @@ fi
 # would advance.
 boot_attempt=$((boot_attempt + 1))
 atomic_write "$STATE_FILE" "cycle=$cycle
+valid_cycles=$valid_cycles
 boot_attempt=$boot_attempt
 pending_cut_ts=$pending_cut_ts
 pending_cut_mono_ns=$pending_cut_mono_ns
@@ -138,20 +159,25 @@ pending_boot_id=$pending_boot_id
 pending_run_seconds=$pending_run_seconds
 "
 if [ "$boot_attempt" -gt "$MAX_BOOT_ATTEMPTS" ]; then
-    echo "cs370-durability: boot_attempt $boot_attempt exceeds the $MAX_BOOT_ATTEMPTS cap (cycle=$cycle), stopping" >&2
+    echo "cs370-durability: boot_attempt $boot_attempt exceeds the $MAX_BOOT_ATTEMPTS cap (valid_cycles=$valid_cycles), stopping" >&2
     stop_for_good
     exit 1
 fi
 
-# Stop condition 2: the cycle counter.
-if [ "$cycle" -ge "$CYCLES" ]; then
-    echo "cs370-durability: $cycle/$CYCLES cycles already done, stopping"
+# Stop condition 2: the *valid* cycle counter -- not the plain attempt
+# counter. An unmeasurable cycle (durability_measure.py returned -1, no
+# record found at all for that boot_id) still gets logged and a results.csv
+# row, but must not count toward "done": the run's final "N/N cycles"
+# claim would otherwise include boots that produced no measurement at all,
+# indistinguishable from a real clean cycle in DESIGN.md's final tally.
+if [ "$valid_cycles" -ge "$CYCLES" ]; then
+    echo "cs370-durability: $valid_cycles/$CYCLES valid cycles done, stopping"
     stop_for_good
     exit 0
 fi
 
 # If a cut is pending, this boot is the one that follows it: measure,
-# record, advance the counter, before considering another cut.
+# record, advance the counter(s), before considering another cut.
 if [ -n "$pending_cut_ts" ]; then
     echo "cs370-durability: measuring cycle $cycle (boot_id=$pending_boot_id, cut at $pending_cut_ts / mono ${pending_cut_mono_ns}ns, waited ${pending_run_seconds}s)"
     sleep "$SETTLE_SECONDS"
@@ -160,7 +186,10 @@ if [ -n "$pending_cut_ts" ]; then
     echo "cs370-durability: cycle $cycle result: $result"
     case "$result" in
         -1.*)
-            echo "cs370-durability: cycle $cycle UNMEASURABLE -- no record found for boot_id=$pending_boot_id; this is a failed cycle, not a clean one" >&2
+            echo "cs370-durability: cycle $cycle UNMEASURABLE -- no record found for boot_id=$pending_boot_id; this is a failed cycle, not a clean one, and does not count toward valid_cycles" >&2
+            ;;
+        *)
+            valid_cycles=$((valid_cycles + 1))
             ;;
     esac
 
@@ -190,6 +219,7 @@ $new_row"
     pending_boot_id=""
     pending_run_seconds=""
     atomic_write "$STATE_FILE" "cycle=$cycle
+valid_cycles=$valid_cycles
 boot_attempt=$boot_attempt
 pending_cut_ts=$pending_cut_ts
 pending_cut_mono_ns=$pending_cut_mono_ns
@@ -197,8 +227,8 @@ pending_boot_id=$pending_boot_id
 pending_run_seconds=$pending_run_seconds
 "
 
-    if [ "$cycle" -ge "$CYCLES" ]; then
-        echo "cs370-durability: $cycle/$CYCLES cycles done, stopping"
+    if [ "$valid_cycles" -ge "$CYCLES" ]; then
+        echo "cs370-durability: $valid_cycles/$CYCLES valid cycles done ($cycle attempts total), stopping"
         stop_for_good
         exit 0
     fi
@@ -217,6 +247,7 @@ fi
 cut_ts="$(now_s)"
 cut_mono_ns="$(now_mono_ns)"
 atomic_write "$STATE_FILE" "cycle=$cycle
+valid_cycles=$valid_cycles
 boot_attempt=$boot_attempt
 pending_cut_ts=$cut_ts
 pending_cut_mono_ns=$cut_mono_ns
@@ -225,10 +256,12 @@ pending_run_seconds=$RUN_SECONDS
 "
 
 echo "cs370-durability: cutting now (boot_id=$boot_id, cut_ts=$cut_ts, cut_mono_ns=$cut_mono_ns)"
-echo b > /proc/sysrq-trigger
+echo b > "$SYSRQ_TRIGGER"
 # Should not return -- sysrq-b reboots immediately. If it somehow didn't,
 # fail loudly rather than silently leaving pending state set with nothing
-# having actually happened.
-sleep 5
+# having actually happened. (Tests point SYSRQ_TRIGGER at a plain file,
+# which obviously "doesn't reboot" either -- they override
+# CUT_FAILSAFE_SLEEP_S to 0 so this is instant there, not a real failure.)
+sleep "$CUT_FAILSAFE_SLEEP_S"
 echo "cs370-durability: sysrq-trigger returned without rebooting, something is wrong" >&2
 exit 1

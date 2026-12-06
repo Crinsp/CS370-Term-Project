@@ -33,11 +33,19 @@ unmeasurable, not zero; callers must not treat that as a clean cycle).
 """
 import argparse
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.dump_log import _SEG_RE, list_segments, read_segment  # noqa: E402
+from tools.dump_log import list_segments, read_segment, segment_boot_id  # noqa: E402
+
+# How many times to re-read from disk, and how long to wait between reads,
+# when the only corruption seen is a good-header segment with a nonzero
+# trailing tail -- see measure()'s docstring for why that specific shape
+# gets a retry instead of an immediate verdict.
+RECOVERY_RETRIES = 4
+RECOVERY_RETRY_DELAY_S = 0.25
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -51,21 +59,17 @@ def parse_args(argv=None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def measure(data_dir, boot_id: int, cut_mono_ns: int) -> tuple[float, int]:
-    """Returns (loss_window_s, corrupt_count) for one boot's segment(s).
-
-    Segments are attributed to boot_id by filename (seg-<boot_id>-<index>.cs370),
-    not by the header's own boot_id field: a torn or corrupt header has no
-    boot_id worth trusting, and a too-short segment has no header at all --
-    both must still count as corrupt for *this* boot, not be silently
-    skipped because there was nothing to compare against.
-    """
+def _scan(data_dir, boot_id: int):
+    """One pass over data_dir's segments for boot_id. Returns
+    (last_mono_ns, corrupt, recovery_race): recovery_race is True iff the
+    *only* corruption this pass found was a good-header segment with a
+    nonzero trailing tail (not yet folded into corrupt -- see measure())."""
     last_mono_ns = None
     corrupt = 0
+    recovery_race = False
 
     for name in list_segments(data_dir):
-        m = _SEG_RE.match(name)
-        if not m or int(m.group(1)) != boot_id:
+        if segment_boot_id(name) != boot_id:
             continue
         seg = read_segment(Path(data_dir) / name)
         if seg.header is None:
@@ -76,14 +80,51 @@ def measure(data_dir, boot_id: int, cut_mono_ns: int) -> tuple[float, int]:
             continue
         if not seg.header.ok:
             corrupt += 1
-        if seg.trailing_bytes:
-            corrupt += 1
+            if seg.trailing_bytes:
+                corrupt += 1  # a bad header is never recovered (see measure()); not a race
+        elif seg.trailing_bytes:
+            recovery_race = True
         for r in seg.records:
             if not r.crc_ok or not r.is_valid:
                 corrupt += 1
                 continue
             if last_mono_ns is None or r.mono_ns > last_mono_ns:
                 last_mono_ns = r.mono_ns
+
+    return last_mono_ns, corrupt, recovery_race
+
+
+def measure(
+    data_dir, boot_id: int, cut_mono_ns: int,
+    retries: int = RECOVERY_RETRIES, retry_delay_s: float = RECOVERY_RETRY_DELAY_S,
+    sleep=time.sleep,
+) -> tuple[float, int]:
+    """Returns (loss_window_s, corrupt_count) for one boot's segment(s).
+
+    Segments are attributed to boot_id by filename (seg-<boot_id>-<index>.cs370),
+    not by the header's own boot_id field: a torn or corrupt header has no
+    boot_id worth trusting, and a too-short segment has no header at all --
+    both must still count as corrupt for *this* boot, not be silently
+    skipped because there was nothing to compare against.
+
+    A good-header segment with a nonzero trailing tail gets a few retried
+    re-reads from disk before counting as corrupt: the store truncates
+    exactly this kind of torn tail at startup (seglog_recover(),
+    src/store/seglog.c), and durability_cycle.sh's SETTLE_SECONDS sleep
+    before calling this script is a fixed guess at how long that recovery
+    takes, not a guarantee it has finished. A bad (unrecognized) header is
+    never touched by recovery -- seglog_recover() returns early and leaves
+    it exactly as found -- so that case is never treated as a race.
+    """
+    last_mono_ns = corrupt = recovery_race = None
+    for attempt in range(retries + 1):
+        last_mono_ns, corrupt, recovery_race = _scan(data_dir, boot_id)
+        if not recovery_race or attempt == retries:
+            break
+        sleep(retry_delay_s)
+
+    if recovery_race:
+        corrupt += 1  # retries exhausted: a real torn tail, not a race
 
     if last_mono_ns is None:
         return -1.0, corrupt

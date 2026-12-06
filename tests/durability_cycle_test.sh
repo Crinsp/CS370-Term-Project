@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Integration test for scripts/durability_cycle.sh's state machine (#34
+# review: "no automated tests for the cycle logic"). Runs the real script
+# against a throwaway STATE_DIR/DATA_DIR, with the real sysrq trigger and
+# systemctl replaced by harmless stand-ins via the CS370_DURABILITY_* env
+# overrides and a PATH shim -- nothing here ever reboots anything or
+# touches a real systemd unit. Not wired into `python -m unittest
+# discover`: this is bash testing bash, a different runner.
+#
+# Covers: the DONE sentinel, the boot-attempt cap (independent of
+# valid_cycles), and the valid_cycles/unmeasurable distinction -- an
+# unmeasurable cycle (durability_measure.py returns -1) must not count
+# toward "done", even though it still gets a results.csv row.
+#
+# Run: bash tests/durability_cycle_test.sh
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CYCLE_SH="$REPO/scripts/durability_cycle.sh"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+FAKE_BIN="$WORK/bin"
+mkdir -p "$FAKE_BIN"
+cat > "$FAKE_BIN/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$FAKE_BIN/systemctl"
+
+STATE_DIR="$WORK/state"
+DATA_DIR="$WORK/data"
+SYSRQ="$WORK/sysrq"
+mkdir -p "$DATA_DIR"
+touch "$SYSRQ"
+
+export PATH="$FAKE_BIN:$PATH"
+export CS370_DURABILITY_STATE_DIR="$STATE_DIR"
+export CS370_DATA_DIR="$DATA_DIR"
+export CS370_DURABILITY_SYSRQ_TRIGGER="$SYSRQ"
+export CS370_DURABILITY_CUT_FAILSAFE_SLEEP_S=0
+export CS370_DURABILITY_RUN_SECONDS_MIN=0
+export CS370_DURABILITY_RUN_SECONDS_MAX=0
+export CS370_DURABILITY_SETTLE_SECONDS=0
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# $1=label $2=expected_rc $3=actual_rc $4=output $5=substring-that-must-appear
+assert_boot() {
+    local label="$1" expected_rc="$2" actual_rc="$3" output="$4" must_contain="$5"
+    [ "$actual_rc" -eq "$expected_rc" ] || fail "$label: exit $actual_rc, expected $expected_rc. Output:
+$output"
+    if [ -n "$must_contain" ]; then
+        case "$output" in
+            *"$must_contain"*) ;;
+            *) fail "$label: expected output to contain '$must_contain'. Output:
+$output" ;;
+        esac
+    fi
+    echo "ok: $label"
+}
+
+run_boot() {
+    # Runs one simulated boot, capturing combined output and exit code
+    # without tripping this test script's own `set -e`.
+    set +e
+    BOOT_OUTPUT="$("$CYCLE_SH" 2>&1)"
+    BOOT_RC=$?
+    set -e
+}
+
+write_boot_id() { printf '%s' "$1" > "$DATA_DIR/boot_id"; }
+
+# $1=boot_id $2=mono_ns -- one clean, valid DHT record (CS370_DATA_DIR
+# convention: seg-<boot_id>-0.cs370, src/store/seglog.h / record.h layout,
+# same packing tests/test_dump_log.py's pack_header/pack_record use).
+write_segment() {
+    local boot_id="$1" mono_ns="$2"
+    python3 -c "
+import struct, sys, zlib
+boot_id, mono_ns, path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+hbody = struct.pack('<8sQQI', b'CS370SEG', boot_id, 0, 1)
+header = hbody + struct.pack('<I', zlib.crc32(hbody))
+rbody = struct.pack('<QIIfHhBB2s', mono_ns, 0, 0, 0.0, 0, 0, 0, 0, b'\\0\\0')
+record = rbody + struct.pack('<I', zlib.crc32(rbody))
+open(path, 'wb').write(header + record)
+" "$boot_id" "$mono_ns" "$DATA_DIR/seg-$boot_id-0.cs370"
+}
+
+# --- Test 1: DONE sentinel stops immediately, before anything else ---
+mkdir -p "$STATE_DIR"
+touch "$STATE_DIR/DONE"
+run_boot
+assert_boot "DONE sentinel" 0 "$BOOT_RC" "$BOOT_OUTPUT" "DONE sentinel present"
+rm -rf "$STATE_DIR"
+
+# --- Test 2: boot-attempt cap trips independently of the cycle counter ---
+export CS370_DURABILITY_MAX_BOOT_ATTEMPTS=2
+export CS370_DURABILITY_CYCLES=100  # never reachable here: no boot_id ever appears
+rm -f "$DATA_DIR/boot_id"
+run_boot; assert_boot "boot_attempt 1/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no $DATA_DIR/boot_id yet"
+run_boot; assert_boot "boot_attempt 2/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no $DATA_DIR/boot_id yet"
+run_boot; assert_boot "boot_attempt cap trips" 1 "$BOOT_RC" "$BOOT_OUTPUT" "exceeds the 2 cap"
+[ -e "$STATE_DIR/DONE" ] || fail "boot_attempt cap: stop_for_good should have left a DONE sentinel"
+unset CS370_DURABILITY_MAX_BOOT_ATTEMPTS
+rm -rf "$STATE_DIR"
+
+# --- Test 3: valid_cycles vs. plain attempts, across an unmeasurable cycle ---
+export CS370_DURABILITY_CYCLES=2
+export CS370_DURABILITY_MAX_BOOT_ATTEMPTS=20
+rm -f "$DATA_DIR"/seg-*.cs370 "$DATA_DIR/boot_id"
+
+# Boot A: first-ever boot, no pending cut -- cuts right away as boot_id=101.
+write_boot_id 101
+run_boot
+assert_boot "boot A: first cut" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=101"
+
+# Boot B: boot_id=101's segment is in place and valid -- measures cycle 0
+# as a real (not unmeasurable) cycle, then immediately cuts again as
+# boot_id=102, all in this one invocation (matches the real script: no
+# `exit` between the measure block and the next cut when more are needed).
+write_segment 101 1
+write_boot_id 102
+run_boot
+assert_boot "boot B: measures cycle 0, cuts again" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cycle 0 result: "
+case "$BOOT_OUTPUT" in
+    *"UNMEASURABLE"*) fail "boot B: cycle 0 had a real segment, must not be UNMEASURABLE:
+$BOOT_OUTPUT" ;;
+esac
+case "$BOOT_OUTPUT" in *"cutting now (boot_id=102"*) ;; *) fail "boot B: expected a second cut in the same boot:
+$BOOT_OUTPUT" ;; esac
+
+# Boot C: boot_id=102 got NO segment at all (simulates a boot that never
+# got far enough to write anything) -- cycle 1 must be UNMEASURABLE and
+# must NOT advance valid_cycles, even though it still gets logged and a
+# results.csv row. Then cuts again as boot_id=103.
+write_boot_id 103
+run_boot
+assert_boot "boot C: cycle 1 is unmeasurable" 1 "$BOOT_RC" "$BOOT_OUTPUT" "UNMEASURABLE"
+case "$BOOT_OUTPUT" in *"cutting now (boot_id=103"*) ;; *) fail "boot C: expected a third cut:
+$BOOT_OUTPUT" ;; esac
+# shellcheck disable=SC1090
+( . "$STATE_DIR/state"; [ "$valid_cycles" -eq 1 ] || fail "after boot C: valid_cycles should be 1 (the unmeasurable cycle must not count), got $valid_cycles"; [ "$cycle" -eq 2 ] || fail "after boot C: cycle (attempt label) should be 2, got $cycle" )
+
+# Boot D: boot_id=103's segment is in place -- measuring it completes the
+# 2nd *valid* cycle (valid_cycles reaches CYCLES=2) despite 3 attempts
+# having happened, and the harness must stop for good.
+write_segment 103 1
+run_boot
+assert_boot "boot D: final valid cycle stops the harness" 0 "$BOOT_RC" "$BOOT_OUTPUT" "2/2 valid cycles done (3 attempts total)"
+[ -e "$STATE_DIR/DONE" ] || fail "boot D: expected a DONE sentinel after the valid-cycle cap"
+
+# A results.csv row must exist for all 3 attempts, with cycle 1's loss
+# window reading exactly the unmeasurable sentinel (-1.000), never 0 --
+# the #34 review's point that an unmeasurable cycle must not look clean.
+results="$(cat "$STATE_DIR/results.csv")"
+case "$results" in
+    *$'\n'1,102,*,-1.000,0$'\n'*) ;;
+    *) fail "results.csv: expected cycle 1's row to read -1.000,0 (unmeasurable). Got:
+$results" ;;
+esac
+line_count="$(printf '%s\n' "$results" | wc -l)"
+[ "$line_count" -eq 4 ] || fail "results.csv: expected a header + 3 rows (4 lines), got $line_count:
+$results"
+echo "ok: boot D + results.csv shape"
+
+# Boot E: DONE is now set -- confirms stop_for_good's sentinel actually
+# prevents a further boot from doing anything at all.
+run_boot
+assert_boot "boot E: DONE from boot D stops further boots" 0 "$BOOT_RC" "$BOOT_OUTPUT" "DONE sentinel present"
+
+echo "all durability_cycle.sh tests passed"
