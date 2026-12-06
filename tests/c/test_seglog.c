@@ -542,6 +542,29 @@ static void test_rotate_failure_marks_stopped(void)
     remove_file(name0);
 }
 
+/* The same, but the failure is in seglog_close() itself (the fd a rotation
+ * closes on its way to the next segment), not in opening the new one.
+ * Closing the real fd out from under seglog_close() makes its own close()
+ * fail EBADF, the same way a double-close would. */
+static void test_rotate_close_failure_marks_stopped(void)
+{
+    struct seglog l;
+    struct cs370_record r = rec(0);
+    char name0[64];
+
+    CHECK(seglog_open(&l, dir, 61, 0, name0, sizeof(name0)) == 0);
+    CHECK(close(l.fd) == 0); /* seglog_close()'s own close() now fails EBADF */
+
+    errno = 0;
+    CHECK(seglog_rotate(&l, dir, 0, NULL, 0) == -1 && errno == EBADF);
+    CHECK(l.fd == -1);
+    CHECK(l.state == SEGLOG_FAILED);
+    CHECK(!seglog_should_rotate(&l, 0));
+    CHECK(seglog_append(&l, &r, 0) == -1);
+
+    remove_file(name0);
+}
+
 /* Rotation closes the current segment (fully synced) and opens the next
  * index under the same boot_id; appended stays cumulative across it, since
  * it counts records for the boot, not the file. */
@@ -781,6 +804,7 @@ int main(void)
     test_recover_open_failure();
     test_should_rotate();
     test_rotate_failure_marks_stopped();
+    test_rotate_close_failure_marks_stopped();
     test_rotate();
     test_rotate_sequence();
     test_recover_after_rotation();

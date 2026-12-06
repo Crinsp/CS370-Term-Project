@@ -692,6 +692,66 @@ static void test_recover_boot_id_gap(void)
     finish_case(before);
 }
 
+/* Combines the two: a boot that rotated (so it has more than one segment)
+ * is the one a later boot_id gap steps back to. Recovery must repair the
+ * *last* of that boot's segments (highest_index(), not index 0), proving
+ * the gap search and the rotation-aware index search compose correctly. */
+static void test_recover_boot_id_gap_after_rotation(void)
+{
+    int before = failures;
+    off_t torn;
+    char p[PATH_MAX];
+    pid_t pid;
+    int fd;
+    FILE *f;
+
+    use_case_dir("recover-gap-rotate");
+    snprintf(p, sizeof(p), "%jd", (intmax_t)(HDR + 3 * REC));
+    setenv("CS370_SEGLOG_MAX_BYTES", p, 1);
+
+    pid = start_store(); /* boot 1: rotates once, mid-boot */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 5); /* 0,1,2 -> seg-1-0 (hits the limit, rotates); 3,4 -> seg-1-1 */
+        CHECK(wait_counts(pid, 5, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+    expect_segment("seg-1-0.cs370", 1, 0, 3);
+    expect_segment("seg-1-1.cs370", 1, 3, 5);
+
+    snprintf(p, sizeof(p), "%s/seg-1-1.cs370", data_dir);
+    torn = HDR + 1 * REC + 10; /* seg-1-1's own tail torn, not seg-1-0's */
+    CHECK(truncate(p, torn) == 0);
+
+    snprintf(p, sizeof(p), "%s/boot_id", data_dir);
+    f = fopen(p, "w"); /* boot 2: counter bumped, segment never created */
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(fputs("2\n", f) >= 0);
+        fclose(f);
+    }
+
+    pid = start_store(); /* boot 3: steps back to boot 1, repairs its last segment */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 50, 52);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("store recover truncated"));
+    expect_segment("seg-1-0.cs370", 1, 0, 3);  /* untouched: it was never the tail */
+    expect_segment("seg-1-1.cs370", 1, 3, 4);  /* repaired: its own torn tail cut */
+    expect_segment("seg-3-0.cs370", 3, 50, 52);
+
+    unsetenv("CS370_SEGLOG_MAX_BYTES");
+    finish_case(before);
+}
+
 /* CS370_SEGLOG_MAX_BYTES lets a test force rotation without writing 8 MiB:
  * once the segment reaches it, the next good record goes into a new,
  * higher-index segment under the same boot, mid-boot, with no restart. */
@@ -865,6 +925,7 @@ int main(void)
     test_recover_on_restart();
     test_recover_first_boot_skipped();
     test_recover_boot_id_gap();
+    test_recover_boot_id_gap_after_rotation();
     test_rotation_via_store();
     test_retention_via_store();
     test_rotation_bytes_override_rejects_huge();

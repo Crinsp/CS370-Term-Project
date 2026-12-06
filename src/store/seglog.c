@@ -314,13 +314,12 @@ static int highest_index(const char *dir, uint64_t boot_id, uint32_t *out)
 {
     DIR *d = opendir(dir);
     struct dirent *ent;
-    int found = 0, rc;
+    int rc = 0; /* 0 = none found yet, 1 = found, -1 = scan failed */
 
     if (!d) {
         fprintf(stderr, "store: recover opendir %s: %s\n", dir, strerror(errno));
         return -1;
     }
-    rc = found;
     for (;;) {
         uint64_t id;
         uint32_t idx;
@@ -339,10 +338,9 @@ static int highest_index(const char *dir, uint64_t boot_id, uint32_t *out)
             continue;
         if (consumed != (int)strlen(ent->d_name) || id != boot_id)
             continue;
-        if (!found || idx > *out)
+        if (rc != 1 || idx > *out)
             *out = idx;
-        found = 1;
-        rc = found;
+        rc = 1;
     }
     if (closedir(d) != 0)
         fprintf(stderr, "store: recover closedir %s: %s\n", dir, strerror(errno));
@@ -526,7 +524,16 @@ int seglog_close(struct seglog *l)
     int rc = seglog_sync(l);
 
     if (l->fd >= 0 && close(l->fd) != 0) {
-        fprintf(stderr, "store: close segment: %s\n", strerror(errno));
+        int e = errno;
+        fprintf(stderr, "store: close segment: %s\n", strerror(e));
+        /* Marks l stopped here, not just logged, so a close failure during
+         * seglog_rotate() (the fd a rotation closes on its way to the next
+         * segment) can't leave state == SEGLOG_OK with fd == -1: the same
+         * bug class open_segment() now guards against on its own
+         * failures. Harmless at the final shutdown close in main.c, which
+         * already turns this return value into a bad exit status and never
+         * reads l again. */
+        stop(l, e, "close segment", 0);
         rc = -1;
     }
     l->fd = -1;

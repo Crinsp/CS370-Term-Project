@@ -16,7 +16,7 @@
  * seglog_recover() repairs the previous boot's segment if a power cut tore
  * it. seglog_rotate() opens index + 1 under the same boot_id once the
  * current segment reaches SEGLOG_MAX_BYTES_DEFAULT; seglog_retain() deletes
- * segments older than RETENTION_SECONDS_DEFAULT so disk use stays bounded.
+ * segments older than RETENTION_DAYS_DEFAULT so disk use stays bounded.
  *
  * Durability: records are written one write() each and made durable with
  * fdatasync() every SEGLOG_SYNC_EVERY records or SEGLOG_SYNC_NS after the
@@ -42,9 +42,8 @@
 /* Rotation and retention defaults (DESIGN.md section 4); both are
  * overridable (CS370_SEGLOG_MAX_BYTES, CS370_RETENTION_DAYS) so tests don't
  * have to write 8 MiB or wait 14 days. */
-#define SEGLOG_MAX_BYTES_DEFAULT  (8ull * 1024 * 1024)
-#define RETENTION_DAYS_DEFAULT    14
-#define RETENTION_SECONDS_DEFAULT (RETENTION_DAYS_DEFAULT * 24ull * 3600ull)
+#define SEGLOG_MAX_BYTES_DEFAULT (8ull * 1024 * 1024)
+#define RETENTION_DAYS_DEFAULT   14
 
 #define SEGLOG_MAGIC   "CS370SEG" /* 8 bytes, no terminator stored */
 #define SEGLOG_VERSION 1u
