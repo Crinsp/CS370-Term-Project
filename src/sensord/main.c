@@ -439,20 +439,17 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
 /* Fills r with one real TSL2591 reading. If s->light_fd is down (never
  * opened successfully, or closed after a previous read failure), reinit
  * is attempted first, right here before the read -- DESIGN.md's
- * failure-mode table's "reinit device". Any failure, in either step,
- * becomes a MISSING record and is logged as `light err errno=<n>` (that
- * table's fixed line for an I2C error); the fd is closed and cleared so
- * the next sample retries init again. A saturated channel is flagged
- * SUSPECT -- the only SUSPECT rule issue #31 asks for. light's absolute-
- * range/rate-of-change bounds in DESIGN.md section 4 are deliberately
- * not applied here: gain is fixed at startup, so every real jump would
- * otherwise look "unexplained", and a lamp switching on or off is
- * exactly the kind of legitimate step change this sensor exists to
- * show. */
+ * failure-mode table's "reinit device". Any failure, whether from that
+ * reinit or from the read itself, becomes a MISSING record, logged as
+ * `light err errno=<n>` (that table's fixed line for an I2C error) with
+ * which step failed appended for field debugging; the fd is closed and
+ * cleared so the next sample retries init again. A saturated channel is
+ * flagged SUSPECT -- the only SUSPECT rule issue #31 asks for (scope
+ * decision: docs/DESIGN.md section 4). */
 static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
 {
     uint16_t c0, c1;
-    int ok;
+    int saturated;
 
     memset(r, 0, sizeof(*r));
     r->mono_ns = mono;
@@ -460,13 +457,21 @@ static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_
     r->wall_s = wall;
     r->source = CS370_SOURCE_LIGHT;
 
-    if (s->light_fd < 0)
+    if (s->light_fd < 0) {
         s->light_fd = light_i2c_init(light_i2c_bus());
-    ok = s->light_fd >= 0 && light_i2c_read_channels(s->light_fd, &c0, &c1) == 0;
-    if (!ok) {
+        if (s->light_fd < 0) {
+            int e = errno;
+
+            fprintf(stderr, "light err errno=%d (%s) step=init\n", e, strerror(e));
+            r->flags = CS370_FLAG_MISSING;
+            cs370_record_seal(r);
+            return;
+        }
+    }
+    if (light_i2c_read_channels(s->light_fd, &c0, &c1) != 0) {
         int e = errno;
 
-        fprintf(stderr, "light err errno=%d (%s)\n", e, strerror(e));
+        fprintf(stderr, "light err errno=%d (%s) step=read\n", e, strerror(e));
         r->flags = CS370_FLAG_MISSING;
         light_i2c_close(s->light_fd);
         s->light_fd = -1; /* next sample retries light_i2c_init() */
@@ -474,13 +479,9 @@ static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_
         return;
     }
 
-    {
-        int saturated;
-
-        r->lux = light_lux(c0, c1, &saturated);
-        if (saturated)
-            r->flags |= CS370_FLAG_SUSPECT;
-    }
+    r->lux = light_lux(c0, c1, &saturated);
+    if (saturated)
+        r->flags |= CS370_FLAG_SUSPECT;
     cs370_record_seal(r);
 }
 
@@ -781,7 +782,7 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
         if (s->light_fd < 0) {
             int e = errno;
 
-            fprintf(stderr, "light err errno=%d (%s)\n", e, strerror(e));
+            fprintf(stderr, "light err errno=%d (%s) step=init\n", e, strerror(e));
             return -1;
         }
     }

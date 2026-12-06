@@ -550,6 +550,36 @@ static void test_dht_real_no_device(void)
     finish_run_dir(before);
 }
 
+/* Light's equivalent of test_dht_real_no_device: CS370_FAKE_SENSORS=0
+ * with CS370_LIGHT_I2C_BUS pointed at a path that does not exist at all
+ * (standing in for a Pi with no TSL2591 wired up -- light_i2c_init()'s
+ * open() fails immediately, before any fd could exist to leak). Checking
+ * that no fd leaked from a step that opens one first and fails later
+ * (open() succeeding, then I2C_SLAVE or the ID check failing) is done at
+ * the unit level instead, directly against light_i2c_init() in
+ * test_light_i2c.c: once this process has exited, /proc/<pid>/fd is
+ * gone regardless of whether anything in it leaked, so that check isn't
+ * meaningful here. */
+static void test_light_real_no_device(void)
+{
+    int before = failures;
+    char bad_bus[340];
+    pid_t pid;
+
+    use_run_dir("light-no-device");
+    snprintf(bad_bus, sizeof(bad_bus), "%s/no-such-i2c-bus", run_dir);
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_LIGHT_I2C_BUS", bad_bus, 1);
+    pid = start_sensord("light");
+    CHECK(pid > 0);
+    if (pid > 0)
+        CHECK(wait_exit(pid, 3000) == 1);
+    CHECK(access(hub_sock, F_OK) != 0);
+    CHECK(log_has("light err errno="));
+    unsetenv("CS370_LIGHT_I2C_BUS");
+    finish_run_dir(before);
+}
+
 /* CS370_FAKE_SENSORS=0 for dht with a fake iio tree standing in for a real
  * dht11@4 device: readings flow end to end (non-FAKE, valid, consecutive
  * seq) to the hub exactly as the fake-sensor tests already check for the
@@ -916,6 +946,7 @@ int main(void)
     test_clean_exit_no_hub();
     test_bad_args();
     test_dht_real_no_device();
+    test_light_real_no_device();
     test_dht_real_end_to_end();
     test_dht_suspect_absolute();
     test_dht_suspect_rate_of_change();

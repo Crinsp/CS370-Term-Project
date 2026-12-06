@@ -15,11 +15,13 @@
 #define REG_ENABLE  0xA0
 #define REG_CONTROL 0xA1
 #define REG_ID      0xB2
+#define REG_STATUS  0xB3
 #define REG_C0DATA  0xB4 /* C0DATAL; C0DATAH/C1DATAL/C1DATAH follow */
 
 #define TSL2591_ID        0x50
 #define ENABLE_PON_AEN    0x03 /* power on + ALS enable */
 #define CONTROL_MED_100MS 0x10 /* gain 25x, integration 100 ms */
+#define STATUS_AVALID     0x01 /* a completed ALS conversion is available */
 
 #define LIGHT_ATIME_MS 100.0f
 #define LIGHT_GAIN     25.0f
@@ -101,9 +103,13 @@ int light_i2c_init(const char *bus_path)
         goto fail;
     return fd;
 
-fail:
+fail: {
+    int e = errno; /* close() may change errno even on success (POSIX) */
+
     close(fd);
+    errno = e;
     return -1;
+}
 }
 
 void light_i2c_close(int fd)
@@ -114,8 +120,20 @@ void light_i2c_close(int fd)
 
 int light_i2c_read_channels(int fd, uint16_t *c0, uint16_t *c1)
 {
-    uint8_t buf[4];
+    uint8_t buf[4], status;
 
+    /* AVALID: a completed conversion is available. Clear right after
+     * ENABLE (or a reinit) while the first ~100 ms integration is still
+     * in progress; reading the channels then would return C0=C1=0, a
+     * valid-looking 0 lux rather than "no data yet". Checked on every
+     * read, not just the first, since the same gap follows any reinit
+     * after an I2C error. */
+    if (smbus_read_byte_data(fd, REG_STATUS, &status) != 0)
+        return -1;
+    if (!(status & STATUS_AVALID)) {
+        errno = EAGAIN;
+        return -1;
+    }
     if (smbus_read_i2c_block(fd, REG_C0DATA, buf, sizeof(buf)) != 0)
         return -1;
     *c0 = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);

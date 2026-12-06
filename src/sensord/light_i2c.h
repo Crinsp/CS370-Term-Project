@@ -28,9 +28,13 @@ int light_i2c_init(const char *bus_path);
 
 void light_i2c_close(int fd);
 
-/* Reads C0 (visible + IR) and C1 (IR) as one 4-byte block starting at
- * 0xB4. Returns 0, or -1 with errno set: from the ioctl/open calls
- * underneath, same as a real I2C NACK or bus error would report. */
+/* Checks the status register's AVALID bit, then reads C0 (visible + IR)
+ * and C1 (IR) as one 4-byte block starting at 0xB4. Returns 0, or -1
+ * with errno set: EAGAIN if AVALID is clear (the first conversion after
+ * ENABLE, or after any reinit, takes about 100 ms; without this check a
+ * read taken too soon would return C0=C1=0, a valid-looking 0 lux rather
+ * than "no data yet"), otherwise from the ioctl/open calls underneath,
+ * same as a real I2C NACK or bus error would report. */
 int light_i2c_read_channels(int fd, uint16_t *c0, uint16_t *c1);
 
 /* Converts one C0/C1 reading into lux, for light_i2c_init()'s fixed

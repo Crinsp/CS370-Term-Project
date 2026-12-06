@@ -1,10 +1,14 @@
 /*
- * Unit tests for light_lux() on known channel counts (docs/DESIGN.md
- * section 5's lux formula). Pure math, no I2C bus or hardware involved:
- * light_i2c_init()/light_i2c_read_channels() need real (or at least
- * ioctl-capable) hardware to exercise, so they are verified against the
- * real TSL2591 by hand instead (see the PR's Pi evidence).
+ * Unit tests for light_i2c.c. Mostly light_lux() on known channel counts
+ * (docs/DESIGN.md section 5's lux formula): pure math, no I2C bus or
+ * hardware involved. light_i2c_init()/light_i2c_read_channels()'s actual
+ * register traffic needs real (or at least ioctl-capable) hardware to
+ * exercise -- verified against the real TSL2591 by hand instead (see the
+ * PR's Pi evidence) -- but light_i2c_init()'s own fd handling on a
+ * failing call can be, and is, tested directly against /dev/null, no
+ * hardware required.
  */
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -24,7 +28,7 @@ static int failures;
 
 static int approx(float got, double want)
 {
-    return fabs((double)got - want) < 0.01;
+    return fabs((double)got - want) < 1e-4;
 }
 
 /* A typical dim-room reading (this project's own real Pi evidence: c0=20,
@@ -113,6 +117,41 @@ static void test_lux_just_under_saturation(void)
     CHECK(!saturated);
 }
 
+/* Counts this process's own open fds via /proc/self/fd, so a test can
+ * check a call under test neither leaked one nor closed one it did not
+ * open: two calls bracketing it net to zero extra fds either way. */
+static int count_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    struct dirent *e;
+    int n = 0;
+
+    if (!d)
+        return -1;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] != '.')
+            n++;
+    }
+    closedir(d);
+    return n;
+}
+
+/* light_i2c_init()'s failure path (ioctl(I2C_SLAVE) failing after open()
+ * already succeeded) must not leak the fd it opened. /dev/null opens
+ * fine but is not an I2C char device, so I2C_SLAVE fails on it with
+ * ENOTTY -- exercising exactly the goto fail: close(fd) path without any
+ * real hardware. */
+static void test_init_closes_fd_on_failure(void)
+{
+    int before = count_open_fds();
+    int fd;
+
+    CHECK(before >= 0);
+    fd = light_i2c_init("/dev/null");
+    CHECK(fd < 0);
+    CHECK(count_open_fds() == before);
+}
+
 int main(void)
 {
     test_lux_normal();
@@ -122,6 +161,7 @@ int main(void)
     test_lux_saturated_c0();
     test_lux_saturated_c1();
     test_lux_just_under_saturation();
+    test_init_closes_fd_on_failure();
 
     if (failures == 0)
         puts("test_light_i2c: ok");
