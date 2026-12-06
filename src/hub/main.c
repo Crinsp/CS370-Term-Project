@@ -90,6 +90,7 @@ struct hub {
     uint64_t logged_dropped;     /* the drop total that line reported */
     uint64_t rejected;           /* invalid records seen since start */
     uint32_t bad_streak[MAX_CLIENTS]; /* consecutive rejects per client slot */
+    int last_source[MAX_CLIENTS]; /* source of the slot's last valid record, -1 = none */
     uint64_t reject_window_ns;   /* start of the current reject log window */
     uint32_t reject_lines;       /* reject lines printed in it; 0 = no window */
     uint64_t reject_suppressed;  /* rejects in it not printed */
@@ -203,6 +204,17 @@ static void end_reject_window(struct hub *h, uint64_t now)
                 h->reject_suppressed, REJECT_LOG_NS / 1000000000ull);
     h->reject_suppressed = 0;
     h->reject_lines = 0;
+}
+
+/* Logs a pending drop total once DROP_LOG_NS has passed since the last drop
+ * line, so the final total of a burst shows up within 10 s instead of waiting
+ * for the store to return or for the next heartbeat (issue #44). Called from
+ * the poll loop's timers. */
+static void log_drops_due(struct hub *h, uint64_t now)
+{
+    if (h->q.dropped != h->logged_dropped &&
+        now - h->last_drop_log_ns >= DROP_LOG_NS)
+        log_drops(h, now, 0);
 }
 
 /* Prints the liveness line the supervisor and the tests look for (client
@@ -407,15 +419,39 @@ static const char *reject_reason(const struct cs370_record *r)
     return "invalid";
 }
 
+/* " sensor=dht" or " sensor=light" for a client whose last valid record came
+ * from that source, else "". Client log lines print the fd as fd=, which is
+ * reused after a sensord restart; the sensor tag says which sensor it is
+ * (issue #44). It comes from the last VALID record, because the source byte
+ * of a record that failed its CRC cannot be trusted. */
+static const char *sensor_tag(const struct hub *h, int slot)
+{
+    switch (h->last_source[slot]) {
+    case CS370_SOURCE_DHT:
+        return " sensor=dht";
+    case CS370_SOURCE_LIGHT:
+        return " sensor=light";
+    default:
+        return "";
+    }
+}
+
 /* Counts one invalid message from the client in h->clients[slot] and logs
  * "hub reject ... reason=<why>", at most REJECT_LOG_BURST lines per
  * REJECT_LOG_NS (the rest are counted for end_reject_window's summary), so a
  * broken sensord cannot bury real events in the log. The client stays
  * connected unless this is its REJECT_CLOSE_AFTER-th invalid message in a
- * row; then it is closed with a log line (issue #41). */
-static void client_reject(struct hub *h, int slot, const char *why, uint64_t now)
+ * row; then it is closed with a log line (issue #41). claimed_source is the
+ * record's source byte when its CRC passed (so the byte is what the client
+ * really sent), else -1; it is logged as source=. */
+static void client_reject(struct hub *h, int slot, const char *why, int claimed_source,
+                          uint64_t now)
 {
     int fd = h->clients[slot];
+    char claimed[24] = "";
+
+    if (claimed_source >= 0)
+        snprintf(claimed, sizeof(claimed), " source=%d", claimed_source);
 
     h->rejected++;
     end_reject_window(h, now);
@@ -423,13 +459,14 @@ static void client_reject(struct hub *h, int slot, const char *why, uint64_t now
         h->reject_window_ns = now;
     if (h->reject_lines < REJECT_LOG_BURST) {
         h->reject_lines++;
-        fprintf(stderr, "hub reject src=%d reason=%s\n", fd, why);
+        fprintf(stderr, "hub reject fd=%d%s reason=%s%s\n", fd, sensor_tag(h, slot), why,
+                claimed);
     } else {
         h->reject_suppressed++;
     }
     if (++h->bad_streak[slot] >= REJECT_CLOSE_AFTER) {
-        fprintf(stderr, "hub client src=%d closing after %d consecutive rejects\n", fd,
-                REJECT_CLOSE_AFTER);
+        fprintf(stderr, "hub client fd=%d%s closing after %d consecutive rejects\n", fd,
+                sensor_tag(h, slot), REJECT_CLOSE_AFTER);
         close_fd(&h->clients[slot], "client");
         h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
     }
@@ -459,28 +496,31 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
 
     if (n == 1) {
         if (!cs370_record_valid(&r)) {
-            client_reject(h, slot, reject_reason(&r), now);
+            const char *why = reject_reason(&r);
+            client_reject(h, slot, why, strcmp(why, "crc") ? r.source : -1, now);
             return;
         }
         h->bad_streak[slot] = 0;
+        h->last_source[slot] = r.source;
         if (hub_queue_push(&h->q, &r))
             log_drops(h, now, 0);
         flush(h, now);
         return;
     }
     if (n == 0) {
-        fprintf(stderr, "hub client src=%d closed\n", fd);
+        fprintf(stderr, "hub client fd=%d%s closed\n", fd, sensor_tag(h, slot));
         close_fd(&h->clients[slot], "client");
         h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
         return;
     }
     if (errno == EMSGSIZE) {
-        client_reject(h, slot, "size", now);
+        client_reject(h, slot, "size", -1, now);
         return;
     }
     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
         return;
-    fprintf(stderr, "hub client src=%d recv: %s, closing\n", fd, strerror(errno));
+    fprintf(stderr, "hub client fd=%d%s recv: %s, closing\n", fd, sensor_tag(h, slot),
+            strerror(errno));
     close_fd(&h->clients[slot], "client");
     h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
 }
@@ -531,11 +571,12 @@ static void handle_accept(struct hub *h, uint64_t now)
         if (h->clients[i] < 0) {
             h->clients[i] = fd;
             h->bad_streak[i] = 0;
-            fprintf(stderr, "hub client src=%d connected\n", fd);
+            h->last_source[i] = -1;
+            fprintf(stderr, "hub client fd=%d connected\n", fd);
             return;
         }
     }
-    fprintf(stderr, "hub client limit %d reached, refusing src=%d\n", MAX_CLIENTS, fd);
+    fprintf(stderr, "hub client limit %d reached, refusing fd=%d\n", MAX_CLIENTS, fd);
     close_fd(&fd, "client");
 }
 
@@ -578,8 +619,9 @@ static void build_pollset(const struct hub *h, struct pollset *ps)
 
 /* How long poll() may sleep, in ms (rounded up so a timer is never early):
  * until the next heartbeat, the next store connect attempt if the store is
- * down, the end of an accept pause, or the end of a reject log window with
- * lines held back, whichever comes first. 0 if a timer is already due. */
+ * down, the end of an accept pause, the end of a reject log window with
+ * lines held back, or the end of the drop-log interval while a drop total is
+ * unlogged, whichever comes first. 0 if a timer is already due. */
 static int poll_timeout_ms(const struct hub *h, uint64_t now)
 {
     uint64_t next = h->next_heartbeat_ns;
@@ -590,6 +632,8 @@ static int poll_timeout_ms(const struct hub *h, uint64_t now)
         next = h->accept_resume_ns;
     if (h->reject_suppressed && h->reject_window_ns + REJECT_LOG_NS < next)
         next = h->reject_window_ns + REJECT_LOG_NS;
+    if (h->q.dropped != h->logged_dropped && h->last_drop_log_ns + DROP_LOG_NS < next)
+        next = h->last_drop_log_ns + DROP_LOG_NS;
     if (next <= now)
         return 0;
     uint64_t ms = (next - now + NS_PER_MS - 1) / NS_PER_MS;
@@ -643,8 +687,8 @@ static int hub_run(struct hub *h)
             handle_store(h, ps.pfd[ps.store_idx].revents, now);
         for (int k = ps.first_client; k < ps.nfds; k++) {
             if (ps.pfd[k].revents & POLLNVAL) {
-                fprintf(stderr, "hub client fd=%d invalid (POLLNVAL), dropping\n",
-                        ps.pfd[k].fd);
+                fprintf(stderr, "hub client fd=%d%s invalid (POLLNVAL), dropping\n",
+                        ps.pfd[k].fd, sensor_tag(h, ps.slot_at[k]));
                 h->clients[ps.slot_at[k]] = -1; /* not open: nothing to close */
                 h->accept_resume_ns = 0;
             } else if (ps.pfd[k].revents) {
@@ -656,6 +700,7 @@ static int hub_run(struct hub *h)
         if (h->accept_resume_ns && now >= h->accept_resume_ns)
             h->accept_resume_ns = 0; /* poll the listener again */
         end_reject_window(h, now);
+        log_drops_due(h, now);
         if (h->store_fd < 0 && now >= h->next_connect_ns)
             store_try_connect(h, now);
         if (now >= h->next_heartbeat_ns)

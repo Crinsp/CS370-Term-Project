@@ -9,7 +9,7 @@
 | any sensord | hang (alive, no output) | no heartbeat/sample within deadline | supervisor SIGKILL then restart | `child dht hung, killed` |
 | hub | exits | supervisor; sensords get `EPIPE`/`ECONNREFUSED` | restart; sensords count dropped samples and reconnect (0.5 s up to 8 s) | `hub restart`, `sensord dht hub lost, dropped=<n>` |
 | hub | store down / not yet started | `connect` fails or `EPIPE` on send | hold up to 256 records, reconnect with backoff (reset only after a connection stays up 10 s), drop oldest on overflow | `hub store lost`, `hub store drop n=<total>` |
-| hub | malformed record from a client | size != 32, CRC mismatch or unknown source | reject the record, keep the connection; close it after 16 invalid in a row. At most 8 reject lines per 10 s, then a `hub reject suppressed n=<k>` summary | `hub reject src=<fd> reason=crc` |
+| hub | malformed record from a client | size != 32, CRC mismatch or unknown source | reject the record, keep the connection; close it after 16 invalid in a row. At most 8 reject lines per 10 s, then a `hub reject suppressed n=<k>` summary | `hub reject fd=<fd> sensor=<dht\|light> reason=crc` (sensor= is from the client's last valid record; omitted if none yet) |
 | sensord | dht11 driver/overlay missing | sysfs path absent at startup | exit 1 (supervisor logs and backs off); dashboard shows DHT DEAD | `sensord dht no iio device` |
 | store | power cut mid-write | CRC/length check at startup scan | truncate to last good record; continue | `recover truncated <bytes>` |
 | store | disk full | `write` returns ENOSPC | stop appending, dashboard flag, keep sensing | `store ENOSPC` |

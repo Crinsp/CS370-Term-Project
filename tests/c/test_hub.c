@@ -362,6 +362,14 @@ static void test_forward(void)
     CHECK(log_has("reason=crc"));
     CHECK(log_has("reason=source"));
     CHECK(log_has("reason=size"));
+    /* Issue #44: lines name the fd as fd= and the sensor from the client's
+     * last valid record (light here); the raw source byte is shown only
+     * when the CRC passed. */
+    CHECK(log_has("hub reject fd="));
+    CHECK(log_has(" sensor=light reason=crc\n"));
+    CHECK(log_has(" sensor=light reason=source source=2\n"));
+    CHECK(log_has(" sensor=light reason=size\n"));
+    CHECK(!log_has("src="));
 
     fds[3] = connect_hub();
     CHECK(fds[3] >= 0);
@@ -419,12 +427,12 @@ static void test_reject_flood(void)
     send_bad_crc(fds[2], 15);
     send_range(fds[2], 0, 1);
     expect_range(fds[1], 0, 1); /* still connected after 15 */
-    CHECK(log_count("hub reject src=") == 8);
+    CHECK(log_count("hub reject fd=") == 8);
 
     send_bad_crc(fds[2], 16);
     CHECK(recv_timeout(fds[2], &r, 3000) == 0); /* hub closed it */
     CHECK(log_has("closing after 16 consecutive rejects"));
-    CHECK(log_count("hub reject src=") == 8);
+    CHECK(log_count("hub reject fd=") == 8);
 
     /* 31 rejects, 8 printed: the window's end reports the other 23. */
     CHECK(wait_log("hub reject suppressed n=23 in last 10 s\n", 12000));
@@ -674,6 +682,38 @@ out:
     if (pid > 0)
         stop_hub(pid);
     close_all(fds, 3);
+    finish_run_dir(before);
+}
+
+/* Issue #44: with the store down for good, the final drop total of a burst
+ * is logged once the 10 s drop-log interval has passed, without waiting for
+ * a store reconnect or a heartbeat. */
+static void test_drop_log_timer(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("drop-timer");
+    pid = start_hub();
+    fd = connect_hub();
+    CHECK(pid > 0 && fd >= 0);
+    if (pid <= 0 || fd < 0)
+        goto out;
+
+    send_range(fd, 0, 300);
+    CHECK(wait_queued(pid, 256, 256, 44));
+    CHECK(log_has("hub store drop n=1\n"));
+    CHECK(wait_log("hub store drop n=44\n", 12000));
+    CHECK(log_count("hub store drop n=") == 2);
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
     finish_run_dir(before);
 }
 
@@ -942,6 +982,7 @@ int main(void)
     test_store_crash_loop();
     test_store_full();
     test_overflow();
+    test_drop_log_timer();
     test_client_limit();
     test_client_nonblocking();
     test_accept_emfile();
