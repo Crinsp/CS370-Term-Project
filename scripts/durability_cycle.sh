@@ -25,7 +25,16 @@
 # directory, or waiting through real multi-second sleeps -- and so a
 # partner's checkout at a different path or username needs nothing
 # hardcoded here to begin with (REPO is self-located; DATA_DIR/STATE_DIR
-# use $HOME, not any one person's literal home directory).
+# fall back to repo_home() below, not any one person's literal home
+# directory, and NOT $HOME: cs370-durability.service is a *system* unit
+# with no User=, so systemd never sets $HOME for it at all -- under
+# `set -u` that is a loud, safe crash ("HOME: unbound variable"), but
+# even if some systemd version did set it, it would be root's $HOME
+# (/root), not the operator's -- silently pointing at the wrong
+# directory instead of crashing. repo_home() resolves the actual owner
+# of this checkout instead, which is correct whether this runs
+# interactively (as that owner, $HOME already correct) or as root via
+# the service (not using $HOME at all).
 set -euo pipefail
 
 CYCLES="${CS370_DURABILITY_CYCLES:-10}"
@@ -63,8 +72,14 @@ CUT_FAILSAFE_SLEEP_S="${CS370_DURABILITY_CUT_FAILSAFE_SLEEP_S:-5}"
 SYSRQ_TRIGGER="${CS370_DURABILITY_SYSRQ_TRIGGER:-/proc/sysrq-trigger}"
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DATA_DIR="${CS370_DATA_DIR:-$HOME/.local/share/cs370/data}"  # same env var and default the store itself uses
-STATE_DIR="${CS370_DURABILITY_STATE_DIR:-$HOME/cs370-durability-test}"
+# Home directory of whoever owns this checkout -- not $HOME, see the
+# comment above set -euo pipefail. Only actually invoked (external
+# `stat`/`getent` calls and all) when a path isn't already overridden:
+# "${VAR:-$(repo_home)/...}" only evaluates the command substitution if
+# VAR is unset or empty, same as any other ${VAR:-default}.
+repo_home() { getent passwd "$(stat -c '%U' "$REPO")" | cut -d: -f6; }
+DATA_DIR="${CS370_DATA_DIR:-$(repo_home)/.local/share/cs370/data}"  # same env var and default the store itself uses
+STATE_DIR="${CS370_DURABILITY_STATE_DIR:-$(repo_home)/cs370-durability-test}"
 STATE_FILE="$STATE_DIR/state"
 DONE_FILE="$STATE_DIR/DONE"
 RESULTS_FILE="$STATE_DIR/results.csv"
