@@ -9,16 +9,27 @@ The loss window is computed on CLOCK_MONOTONIC (--cut-mono-ns vs each
 record's own mono_ns, src/common/record.h), not on wall_s: this Pi has
 no RTC (confirmed via `timedatectl`), and systemd-timesyncd steps the
 wall clock by tens of seconds during a fair number of boots (confirmed
-by comparing wall_s span to mono_ns span within single boots' segments
--- see PROMPTLOG.md). A step landing between the last record and the
-cut would silently inflate a wall-clock-based loss window by the size
-of the step; mono_ns is shared between the store process and this
-script's own boot (same kernel, same clock), so it isn't affected.
+by comparing wall_s span to mono_ns span within single boots' segments).
+A step landing between the last record and the cut would silently
+inflate a wall-clock-based loss window by the size of the step; mono_ns
+is shared between the store process and this script's own boot (same
+kernel, same clock), so it isn't affected.
+
+--cut-mono-ns is read in durability_cycle.sh before that value's own
+atomic_write (temp file + fsync + rename + directory fsync) to the state
+file -- it has to be durable before the unclean cut, and persisting it
+takes nonzero time, so it is captured slightly *before* the real cut
+instant. The loss window this script reports is therefore a slight
+underestimate of the true gap (bounded by how long that atomic_write
+takes, typically low milliseconds), never an overestimate; the max(0.0,
+...) clamp below exists for exactly this reason, so a record stamped in
+that same narrow window can legitimately report a 0.000s loss window
+(see docs/DESIGN.md section 6).
 
 Usage: python3 scripts/durability_measure.py --dir DATA_DIR --boot-id N --cut-mono-ns NANOSECONDS
 Prints exactly one line to stdout: <loss_window_s>,<corrupt_count>
 (loss_window_s is -1 if no record at all was found for that boot_id --
-unmeasurable, not zero).
+unmeasurable, not zero; callers must not treat that as a clean cycle).
 """
 import argparse
 import sys
@@ -26,7 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.dump_log import list_segments, read_segment  # noqa: E402
+from tools.dump_log import _SEG_RE, list_segments, read_segment  # noqa: E402
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -40,14 +51,28 @@ def parse_args(argv=None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv=None) -> int:
-    args = parse_args(argv)
+def measure(data_dir, boot_id: int, cut_mono_ns: int) -> tuple[float, int]:
+    """Returns (loss_window_s, corrupt_count) for one boot's segment(s).
+
+    Segments are attributed to boot_id by filename (seg-<boot_id>-<index>.cs370),
+    not by the header's own boot_id field: a torn or corrupt header has no
+    boot_id worth trusting, and a too-short segment has no header at all --
+    both must still count as corrupt for *this* boot, not be silently
+    skipped because there was nothing to compare against.
+    """
     last_mono_ns = None
     corrupt = 0
 
-    for name in list_segments(args.dir):
-        seg = read_segment(Path(args.dir) / name)
-        if seg.header is None or seg.header.boot_id != args.boot_id:
+    for name in list_segments(data_dir):
+        m = _SEG_RE.match(name)
+        if not m or int(m.group(1)) != boot_id:
+            continue
+        seg = read_segment(Path(data_dir) / name)
+        if seg.header is None:
+            # Too short to hold a header: a segment-header write torn by
+            # the power cut this test deliberately causes. Nothing else
+            # to read from it, but it is corruption, not an empty boot.
+            corrupt += 1
             continue
         if not seg.header.ok:
             corrupt += 1
@@ -61,10 +86,16 @@ def main(argv=None) -> int:
                 last_mono_ns = r.mono_ns
 
     if last_mono_ns is None:
+        return -1.0, corrupt
+    return max(0.0, (cut_mono_ns - last_mono_ns) / 1e9), corrupt
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    loss_window, corrupt = measure(args.dir, args.boot_id, args.cut_mono_ns)
+
+    if loss_window < 0:
         print(f"durability_measure: no records found for boot_id={args.boot_id}", file=sys.stderr)
-        loss_window = -1
-    else:
-        loss_window = max(0.0, (args.cut_mono_ns - last_mono_ns) / 1e9)
 
     print(f"{loss_window:.3f},{corrupt}")
     return 0

@@ -11,25 +11,29 @@
 # produce an extra harmless no-op boot -- never an extra reboot:
 #   1. a DONE sentinel file
 #   2. the cycle counter (durable: temp file, fsync, rename)
-#   3. a wall-clock cap, independent of the counter
+#   3. a boot-attempt cap, independent of the counter
 # Any unexpected error aborts via `set -e` before the reboot line at the
 # bottom, so a bug here fails safe.
 #
-# State lives under $STATE_DIR, not in the repo: state (the counter and
+# State lives under $STATE_DIR, not in the repo: state (both counters and
 # any pending measurement), results.csv (one row per finished cycle),
-# started_at (for the wall-clock cap), DONE (the sentinel).
+# DONE (the sentinel).
 set -euo pipefail
 
 CYCLES=10
-# With the atomic_write directory-fsync fix, the 10-cycle run on 2026-12-06
-# advanced the counter every boot: ~63-66s/cycle end to end (RUN_SECONDS +
-# boot + SETTLE_SECONDS + measure) with RUN_SECONDS fixed at 20s -- i.e.
-# ~43-46s of boot+settle+measure overhead per cycle. RUN_SECONDS is now
-# randomized between RUN_SECONDS_MIN and RUN_SECONDS_MAX (below), so worst
-# case per cycle is ~46 + RUN_SECONDS_MAX = ~81s. 10 cycles needs 11 boots
-# (first boot just cuts, no measurement yet) -- call it ~81*11 = ~891s
-# worst case. 1800s is still ~2x that.
-MAX_TOTAL_SECONDS=1800
+# Stop condition 3 used to be a wall-clock cap (elapsed since a recorded
+# start time). This Pi has no RTC and systemd-timesyncd steps the wall
+# clock during some boots (the evidence shows it directly: cycle 1's
+# cut_ts in docs/evidence/2026-12-06-durability-10cycle-randomized-run.csv
+# is about 215s *earlier* than cycle 0's, same direction a step would
+# produce) -- a step could make a wall-clock elapsed() go negative or
+# jump, so the cap could trip early or fail to trip at all. boot_attempt
+# below counts actual boots instead, which a clock step can't perturb.
+#
+# 10 cycles needs 11 boots in the no-skips case (first boot just cuts, no
+# measurement yet); budget for several "no boot_id yet" skips too (each
+# consumes a boot_attempt but not a cycle). 40 is generous for either.
+MAX_BOOT_ATTEMPTS=40
 # Randomized per-cycle wait before the next cut, picked fresh each boot
 # (below). A fixed 20s is an exact multiple of both LIGHT_PERIOD_NS (0.5s)
 # and DHT_PERIOD_NS (2s, src/sensord/main.c) so every cut would land at
@@ -46,7 +50,6 @@ REPO="$GERRITT_HOME/work/cs370-term-project"
 DATA_DIR="$GERRITT_HOME/.local/share/cs370/data"
 STATE_DIR="$GERRITT_HOME/cs370-durability-test"
 STATE_FILE="$STATE_DIR/state"
-STARTED_FILE="$STATE_DIR/started_at"
 DONE_FILE="$STATE_DIR/DONE"
 RESULTS_FILE="$STATE_DIR/results.csv"
 
@@ -57,6 +60,21 @@ now_s() { date +%s; }
 # and shared with the store process on this same boot -- unlike now_s(), not
 # affected by systemd-timesyncd stepping the wall clock (this Pi has no RTC).
 now_mono_ns() { python3 -c "import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1e9))"; }
+
+# fsync a regular file ($1, default) or a directory ($1 dir): bash has no
+# builtin fsync. Used by atomic_write below for both the renamed-into-place
+# tmp file's data and (separately) the directory entry the rename itself
+# changes -- see atomic_write's own comment for why both are needed.
+fsync_path() {
+    local path="$1" kind="${2:-file}"
+    python3 -c "
+import os, sys
+flag = os.O_RDONLY if sys.argv[2] == 'dir' else os.O_WRONLY
+fd = os.open(sys.argv[1], flag)
+os.fsync(fd)
+os.close(fd)
+" "$path" "$kind"
+}
 
 stop_for_good() {
     # Disable AND mask: disable alone only removes the WantedBy link (no
@@ -84,19 +102,9 @@ atomic_write() {
     dir="$(dirname "$path")"
     tmp="$(mktemp "$dir/.tmp.XXXXXX")"
     printf '%s' "$content" > "$tmp"
-    python3 -c "
-import os, sys
-fd = os.open(sys.argv[1], os.O_WRONLY)
-os.fsync(fd)
-os.close(fd)
-" "$tmp"
+    fsync_path "$tmp"
     mv -f "$tmp" "$path"
-    python3 -c "
-import os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
-os.fsync(fd)
-os.close(fd)
-" "$dir"
+    fsync_path "$dir" dir
 }
 
 # Stop condition 1: sentinel, checked before anything else.
@@ -105,8 +113,9 @@ if [ -e "$DONE_FILE" ]; then
     exit 0
 fi
 
-# cycle=N  pending_cut_ts=  pending_cut_mono_ns=  pending_boot_id=  pending_run_seconds=
+# cycle=N  boot_attempt=N  pending_cut_ts=  pending_cut_mono_ns=  pending_boot_id=  pending_run_seconds=
 cycle=0
+boot_attempt=0
 pending_cut_ts=""
 pending_cut_mono_ns=""
 pending_boot_id=""
@@ -116,14 +125,20 @@ if [ -f "$STATE_FILE" ]; then
     . "$STATE_FILE"
 fi
 
-# Stop condition 3: wall-clock cap, independent of the counter below.
-if [ ! -f "$STARTED_FILE" ]; then
-    atomic_write "$STARTED_FILE" "$(now_s)"
-fi
-started_at="$(cat "$STARTED_FILE")"
-elapsed=$(( $(now_s) - started_at ))
-if [ "$elapsed" -gt "$MAX_TOTAL_SECONDS" ]; then
-    echo "cs370-durability: ${elapsed}s since start exceeds the ${MAX_TOTAL_SECONDS}s cap (cycle=$cycle), stopping" >&2
+# Stop condition 3: boot-attempt cap, independent of the cycle counter
+# below. Persisted immediately (own atomic_write) so it reflects every
+# boot that reached this point, even one that dies before cycle itself
+# would advance.
+boot_attempt=$((boot_attempt + 1))
+atomic_write "$STATE_FILE" "cycle=$cycle
+boot_attempt=$boot_attempt
+pending_cut_ts=$pending_cut_ts
+pending_cut_mono_ns=$pending_cut_mono_ns
+pending_boot_id=$pending_boot_id
+pending_run_seconds=$pending_run_seconds
+"
+if [ "$boot_attempt" -gt "$MAX_BOOT_ATTEMPTS" ]; then
+    echo "cs370-durability: boot_attempt $boot_attempt exceeds the $MAX_BOOT_ATTEMPTS cap (cycle=$cycle), stopping" >&2
     stop_for_good
     exit 1
 fi
@@ -143,6 +158,11 @@ if [ -n "$pending_cut_ts" ]; then
     result="$(python3 "$REPO/scripts/durability_measure.py" \
         --dir "$DATA_DIR" --boot-id "$pending_boot_id" --cut-mono-ns "$pending_cut_mono_ns")"
     echo "cs370-durability: cycle $cycle result: $result"
+    case "$result" in
+        -1.*)
+            echo "cs370-durability: cycle $cycle UNMEASURABLE -- no record found for boot_id=$pending_boot_id; this is a failed cycle, not a clean one" >&2
+            ;;
+    esac
 
     # Rewrite the whole file through atomic_write (not a plain `>>` append)
     # for the same reason the state file gets it: this line is followed
@@ -170,6 +190,7 @@ $new_row"
     pending_boot_id=""
     pending_run_seconds=""
     atomic_write "$STATE_FILE" "cycle=$cycle
+boot_attempt=$boot_attempt
 pending_cut_ts=$pending_cut_ts
 pending_cut_mono_ns=$pending_cut_mono_ns
 pending_boot_id=$pending_boot_id
@@ -196,6 +217,7 @@ fi
 cut_ts="$(now_s)"
 cut_mono_ns="$(now_mono_ns)"
 atomic_write "$STATE_FILE" "cycle=$cycle
+boot_attempt=$boot_attempt
 pending_cut_ts=$cut_ts
 pending_cut_mono_ns=$cut_mono_ns
 pending_boot_id=$boot_id

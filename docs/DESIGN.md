@@ -144,38 +144,49 @@ DHT11 (2026-10-28): before the change `/boot/firmware/config.txt` had no `dht11`
 
 ### Results (2026-12-06)
 
-Durability (issue #34): three runs on the Pi via `scripts/durability_cycle.sh`
-(forces an unclean reboot through `/proc/sysrq-trigger`) and
-`scripts/durability_measure.py` (measures the loss window and corrupt-record
-count on the next boot). Raw evidence under `docs/evidence/`:
+Durability (issue #34), authoritative run:
+`docs/evidence/2026-12-06-durability-10cycle-randomized-run.csv`, via
+`scripts/durability_cycle.sh` (forces an unclean reboot through
+`/proc/sysrq-trigger` once per cycle, cut timing randomized 5-35 s per
+cycle so cuts land at random phases of the sensors' write cycle, as #34
+asks for rather than a fixed interval) and `scripts/durability_measure.py`
+(measures the loss window and corrupt-record count on the next boot).
+**10/10 cycles, loss window 0.000-4.905 s** — within the 5 s target in
+every cycle.
+
+Corrupt-record count caveat: this run's segments were scored with a
+version of `durability_measure.py` that filtered by a segment's *header*
+boot_id and skipped any segment whose header was unreadable (too short to
+decode at all) without counting it as corrupt -- exactly the shape a torn
+header write from this test's own power cut would take. That bug is fixed
+(segments are now attributed by filename, `seg-<boot_id>-<index>.cs370`,
+and a missing/bad header counts as corrupt on its own; see
+`tests/test_durability_measure.py`), but the fix came after this run, and
+the per-boot segment files it measured no longer exist to re-score (each
+boot's data directory is gone by the next cycle's write/rotation). The
+run's reported count was 0, but **that count is not verified against the
+one failure mode the bug could have hidden**; treat it as provisional
+until a fresh run with the fixed script reproduces 0 corrupt records.
+
+Superseded/earlier evidence, kept rather than deleted, each not the
+authoritative number for the reason given:
 
 - `2026-12-06-durability-5cycle-run.csv` — 5 cycles, fixed 20 s interval
-  between cuts (early validation run). Loss window 2-5 s, 0 corrupt records.
+  (early validation run, same fixed-interval caveat as below). Loss window
+  2-5 s.
 - `2026-12-06-durability-10cycle-fixed-interval-run.csv` — 10 cycles, fixed
-  20 s interval. Loss window 1-3 s, 0 corrupt records. Not the authoritative
-  run: a fixed 20 s is an exact multiple of both sensors' write periods
-  (0.5 s light, 2 s DHT, `src/sensord/main.c`), so every cut landed at close
-  to the same phase of the write cycle — not the "at random" #34 asks for.
-- `2026-12-06-durability-10cycle-randomized-run-partial-cycle0-lost.csv` — a
-  10-cycle attempt with cut timing randomized 5-35 s to fix the above.
-  Cycle 0's result row was lost to a separate bug: `results.csv` was
+  20 s interval. Loss window 1-3 s. A fixed 20 s is an exact multiple of
+  both sensors' write periods (0.5 s light, 2 s DHT, `src/sensord/main.c`),
+  so every cut landed at close to the same phase of the write cycle — not
+  the "at random" #34 asks for.
+- `2026-12-06-durability-10cycle-randomized-run-partial-cycle0-lost.csv` —
+  a 10-cycle attempt with the randomized cut timing above. Cycle 0's
+  result row was lost to a separate, since-fixed bug: `results.csv` was
   extended with a plain `>>` append, raced by the same unclean power cut it
-  was measuring, which left the row as a block of NUL bytes. Kept as
-  evidence of that bug, not of the durability mechanism; fixed by rewriting
-  `results.csv` atomically (temp file + fsync + rename + directory fsync)
-  every cycle instead of appending.
-- `2026-12-06-durability-10cycle-randomized-run.csv` — the corrected run,
-  same randomized 5-35 s cut timing, with the append fix above and with the
-  loss window computed on `CLOCK_MONOTONIC` instead of wall-clock seconds
-  (this Pi has no RTC, and `systemd-timesyncd` steps the wall clock during
-  some boots, which would silently inflate a wall-clock-based measurement).
-  **10/10 cycles, 0 corrupt records, loss window 0.000-4.905 s** — within
-  the 5 s target in every cycle.
+  was measuring, which left the row as a block of NUL bytes.
 
-The randomized run is the authoritative measurement, since it is the one
-that actually cuts power at random during writes as specified: **loss
-window 0.000-4.905 s, 0 corrupt records (25/25 cycles clean across all
-three runs)**, meeting both targets in this row.
+All of the above were also scored with the pre-fix `durability_measure.py`
+and carry the same corrupt-count caveat as the authoritative run.
 
 ## 7. Ownership and AI-use plan
 
