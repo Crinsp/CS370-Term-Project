@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -39,6 +40,7 @@ static int failures;
     } while (0)
 
 #define TIMEOUT -2
+#define MAX_TEST_CLIENTS 8 /* the hub's client limit */
 
 static char base[] = "/tmp/cs370-test-hub-XXXXXX";
 static char run_dir[256]; /* short /tmp path, so the joins below always fit */
@@ -81,7 +83,9 @@ static void finish_run_dir(int failures_before)
         perror("rmdir run dir");
 }
 
-static pid_t start_hub(void)
+/* Starts the hub with stderr in hub.log. A nonzero nofile caps the hub's
+ * RLIMIT_NOFILE, to run it out of fds. */
+static pid_t start_hub_nofile(rlim_t nofile)
 {
     pid_t pid = fork();
 
@@ -89,12 +93,22 @@ static pid_t start_hub(void)
         int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd < 0 || dup2(fd, STDERR_FILENO) < 0)
             _exit(127);
+        if (nofile) {
+            struct rlimit rl = {nofile, nofile};
+            if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+                _exit(127);
+        }
         execl(HUB_BIN, "hub", (char *)NULL);
         _exit(127);
     }
     if (pid < 0)
         perror("fork");
     return pid;
+}
+
+static pid_t start_hub(void)
+{
+    return start_hub_nofile(0);
 }
 
 /* Exit status once the hub exits on its own within ms, else -1 (and it is
@@ -657,6 +671,61 @@ out:
     finish_run_dir(before);
 }
 
+/* Issue #43: with a low RLIMIT_NOFILE the hub runs out of fds before the
+ * client limit, and accept() fails with EMFILE while the connection waits in
+ * the backlog. The hub must pause the listener instead of spinning (a spin
+ * logs "ipc: accept" thousands of times a second), keep serving, and accept
+ * the waiting client once another client closes. Clients are connected until
+ * the pause shows up, so the hub's exact fd count (ASan adds some) does not
+ * matter. */
+static void test_accept_emfile(void)
+{
+    int before = failures;
+    int fds[MAX_TEST_CLIENTS];
+    int n = 0;
+    struct hub_status s;
+    pid_t pid = -1;
+
+    for (int i = 0; i < MAX_TEST_CLIENTS; i++)
+        fds[i] = -1;
+    use_run_dir("emfile");
+    pid = start_hub_nofile(12);
+    CHECK(pid > 0);
+    if (pid <= 0)
+        goto out;
+    while (n < MAX_TEST_CLIENTS) {
+        fds[n] = connect_hub();
+        CHECK(fds[n] >= 0);
+        if (fds[n++] < 0)
+            goto out;
+        if (wait_log("hub accept paused", 300))
+            break;
+    }
+    CHECK(log_has("hub accept paused"));
+    if (!log_has("hub accept paused") || n < 2)
+        goto out;
+
+    /* n - 1 clients were accepted; fds[n - 1] waits in the backlog. */
+    sleep_ms(1500);
+    CHECK(log_count("ipc: accept") <= 4);
+    CHECK(hub_status(pid, &s) == 0 && s.clients == n - 1);
+
+    close(fds[0]);
+    fds[0] = -1;
+    CHECK(wait_log("hub accept resumed", 3000));
+    send_range(fds[n - 1], 0, 1);
+    CHECK(wait_queued(pid, 1, 1, 0));
+    CHECK(hub_status(pid, &s) == 0 && s.clients == n - 1);
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    close_all(fds, MAX_TEST_CLIENTS);
+    finish_run_dir(before);
+}
+
 /* Counts the hub's open sockets and how many of them lack O_NONBLOCK, by
  * reading /proc/<pid>/fd and /proc/<pid>/fdinfo (Linux, like the hub). The
  * fdinfo "flags:" line is octal. Returns the socket count, -1 if /proc cannot
@@ -817,6 +886,7 @@ int main(void)
     test_overflow();
     test_client_limit();
     test_client_nonblocking();
+    test_accept_emfile();
     test_shutdown_queued();
     test_startup_failure();
 

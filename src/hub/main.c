@@ -57,6 +57,10 @@
  * backoff. Longer than any crash-loop cycle we expect, shorter than the 60 s
  * heartbeat deadline. */
 #define STORE_HEALTHY_NS (10ull * 1000000000ull)
+/* How long the listener is left out of the pollset after accept() fails for
+ * lack of fds or memory (issue #43). The pending connection waits in the
+ * backlog meanwhile. */
+#define ACCEPT_PAUSE_NS  (1000ull * NS_PER_MS)
 
 /* Fixed pollfd slots; the store (when connected) and the clients follow. */
 enum { SLOT_SIG, SLOT_LISTEN, SLOT_FIRST_DYNAMIC };
@@ -78,6 +82,8 @@ struct hub {
     uint64_t last_drop_log_ns;   /* when the drop total was last logged */
     uint64_t logged_dropped;     /* the drop total that line reported */
     uint64_t rejected;           /* invalid records seen since start */
+    uint64_t accept_resume_ns;   /* listener left out of poll until then; 0 = polled */
+    int accept_paused;           /* accept() is failing for lack of resources */
     char hub_path[PATH_MAX];
     char store_path[PATH_MAX];
 };
@@ -410,6 +416,7 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
     if (n == 0) {
         fprintf(stderr, "hub client src=%d closed\n", fd);
         close_fd(&h->clients[slot], "client");
+        h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
         return;
     }
     if (errno == EMSGSIZE) {
@@ -421,10 +428,20 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
         return;
     fprintf(stderr, "hub client src=%d recv: %s, closing\n", fd, strerror(errno));
     close_fd(&h->clients[slot], "client");
+    h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
 }
 
 /* Accepts one pending connection on the listener and gives it a free slot.
- *   accept failure   -> nothing to do (cs370_accept logged it unless it was
+ *   EMFILE, ENFILE,
+ *   ENOBUFS, ENOMEM  -> out of fds or memory. The connection stays in the
+ *                       backlog and the listener stays POLLIN-ready, so
+ *                       polling it again would spin the loop (issue #43).
+ *                       Instead it is left out of the pollset for
+ *                       ACCEPT_PAUSE_NS, or until a client closes and frees
+ *                       an fd. "paused" and "resumed" are logged once each
+ *                       per episode (cs370_accept still logs each failed try,
+ *                       so at most one line per pause).
+ *   other failure    -> nothing to do (cs370_accept logged it unless it was
  *                       EAGAIN/EINTR)
  *   no free slot     -> the connection is refused (closed) with a log line;
  *                       the first MAX_CLIENTS keep working
@@ -433,12 +450,25 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
  * The accepted fd must be made non-blocking here: accept4() does not copy
  * O_NONBLOCK from the listener, and a blocking client fd would let one
  * spurious POLLIN freeze the whole single-threaded loop (issue #40). */
-static void handle_accept(struct hub *h)
+static void handle_accept(struct hub *h, uint64_t now)
 {
     int fd = cs370_accept(h->lfd);
 
-    if (fd < 0)
+    if (fd < 0) {
+        int e = errno;
+        if (e == EMFILE || e == ENFILE || e == ENOBUFS || e == ENOMEM) {
+            if (!h->accept_paused)
+                fprintf(stderr, "hub accept paused: %s, retry in %llu ms\n", strerror(e),
+                        (unsigned long long)(ACCEPT_PAUSE_NS / NS_PER_MS));
+            h->accept_paused = 1;
+            h->accept_resume_ns = now + ACCEPT_PAUSE_NS;
+        }
         return; /* logged by cs370_accept unless EAGAIN/EINTR */
+    }
+    if (h->accept_paused) {
+        fprintf(stderr, "hub accept resumed\n");
+        h->accept_paused = 0;
+    }
     if (set_nonblock(fd) != 0) {
         close_fd(&fd, "client");
         return;
@@ -458,7 +488,8 @@ static void handle_accept(struct hub *h)
  * 7. Poll loop
  * ---------------------------------------------------------------------- */
 
-/* Fills ps for the next poll(): signal pipe and listener (always, POLLIN),
+/* Fills ps for the next poll(): signal pipe and listener (always, POLLIN;
+ * the listener's fd is -1, which poll() skips, while accept is paused),
  * the store if connected (POLLIN to notice it closing, plus POLLOUT only
  * while records are queued, so an idle writable socket does not spin the
  * loop), then each connected client (POLLIN). Records which pfd index is the
@@ -468,7 +499,10 @@ static void build_pollset(const struct hub *h, struct pollset *ps)
     int n = SLOT_FIRST_DYNAMIC;
 
     ps->pfd[SLOT_SIG] = (struct pollfd){.fd = sig_pipe[0], .events = POLLIN};
-    ps->pfd[SLOT_LISTEN] = (struct pollfd){.fd = h->lfd, .events = POLLIN};
+    ps->pfd[SLOT_LISTEN] = (struct pollfd){
+        .fd = h->accept_resume_ns ? -1 : h->lfd,
+        .events = POLLIN,
+    };
     ps->store_idx = -1;
     if (h->store_fd >= 0) {
         ps->store_idx = n;
@@ -488,14 +522,17 @@ static void build_pollset(const struct hub *h, struct pollset *ps)
 }
 
 /* How long poll() may sleep, in ms (rounded up so a timer is never early):
- * until the next heartbeat, or until the next store connect attempt if the
- * store is down and that comes first. 0 if a timer is already due. */
+ * until the next heartbeat, the next store connect attempt if the store is
+ * down, or the end of an accept pause, whichever comes first. 0 if a timer
+ * is already due. */
 static int poll_timeout_ms(const struct hub *h, uint64_t now)
 {
     uint64_t next = h->next_heartbeat_ns;
 
     if (h->store_fd < 0 && h->next_connect_ns < next)
         next = h->next_connect_ns;
+    if (h->accept_resume_ns && h->accept_resume_ns < next)
+        next = h->accept_resume_ns;
     if (next <= now)
         return 0;
     uint64_t ms = (next - now + NS_PER_MS - 1) / NS_PER_MS;
@@ -552,12 +589,15 @@ static int hub_run(struct hub *h)
                 fprintf(stderr, "hub client fd=%d invalid (POLLNVAL), dropping\n",
                         ps.pfd[k].fd);
                 h->clients[ps.slot_at[k]] = -1; /* not open: nothing to close */
+                h->accept_resume_ns = 0;
             } else if (ps.pfd[k].revents) {
                 handle_client(h, ps.slot_at[k], now);
             }
         }
         if (ps.pfd[SLOT_LISTEN].revents & POLLIN)
-            handle_accept(h);
+            handle_accept(h, now);
+        if (h->accept_resume_ns && now >= h->accept_resume_ns)
+            h->accept_resume_ns = 0; /* poll the listener again */
         if (h->store_fd < 0 && now >= h->next_connect_ns)
             store_try_connect(h, now);
         if (now >= h->next_heartbeat_ns)
