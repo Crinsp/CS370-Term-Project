@@ -16,6 +16,7 @@ ISO-8601 datetime and filters on the record's wall_s (advisory: the clock
 can jump, same as the store's own doc comments say).
 """
 import argparse
+import math
 import os
 import re
 import struct
@@ -35,12 +36,17 @@ MAGIC = b"CS370SEG"
 _RECORD_FMT = "<QIIfHhBB2sI"  # mono_ns seq wall_s lux rh temp_c source flags reserved crc32
 _HEADER_FMT = "<8sQQII"  # magic boot_id boot_wall_s version crc32
 
-SOURCE_NAMES = {0: "dht", 1: "light"}
+SOURCE_DHT = 0
+SOURCE_LIGHT = 1
+SOURCE_COUNT = 2
+
+SOURCE_NAMES = {SOURCE_DHT: "dht", SOURCE_LIGHT: "light"}
 NAME_TO_SOURCE = {name: source for source, name in SOURCE_NAMES.items()}
 
 FLAG_FAKE = 1 << 0
 FLAG_SUSPECT = 1 << 1
 FLAG_MISSING = 1 << 2
+FLAGS_MASK = FLAG_FAKE | FLAG_SUSPECT | FLAG_MISSING
 
 _SEG_RE = re.compile(r"^seg-(\d+)-(\d+)\.cs370$")
 
@@ -66,6 +72,7 @@ class Record:
 
     offset: int
     crc_ok: bool
+    is_valid: bool = True  # meaningful only when crc_ok; see decode_record
     seq: int = 0
     source: int = 0
     wall_s: int = 0
@@ -82,8 +89,8 @@ class Record:
         return SOURCE_NAMES.get(self.source, f"unknown({self.source})")
 
     def labels(self) -> str:
-        """FAKE/SUSPECT/MISSING, space-separated, fixed order, empty if
-        none apply. CLAUDE.md: fake data is labeled everywhere it
+        """FAKE/SUSPECT/MISSING/INVALID, space-separated, fixed order,
+        empty if none apply. CLAUDE.md: fake data is labeled everywhere it
         appears, so this is never left off a line where it's set."""
         tags = []
         if self.is_fake:
@@ -92,6 +99,8 @@ class Record:
             tags.append("SUSPECT")
         if self.is_missing:
             tags.append("MISSING")
+        if not self.is_valid:
+            tags.append("INVALID")
         return " ".join(tags)
 
 
@@ -121,18 +130,37 @@ def decode_record(data: bytes, offset: int = 0) -> Record:
     CRC (see the Record docstring): the caller decides how to report it."""
     if len(data) != RECORD_SIZE:
         raise ValueError(f"record must be exactly {RECORD_SIZE} bytes, got {len(data)}")
-    mono_ns, seq, wall_s, lux, rh, temp_c, source, flags, _reserved, crc = struct.unpack(
+    mono_ns, seq, wall_s, lux, rh, temp_c, source, flags, reserved, crc = struct.unpack(
         _RECORD_FMT, data
     )
     if zlib.crc32(data[: RECORD_SIZE - 4]) != crc:
         return Record(offset=offset, crc_ok=False)
 
     is_missing = bool(flags & FLAG_MISSING)
-    has_th = source == NAME_TO_SOURCE["dht"] and not is_missing
-    has_lux = source == NAME_TO_SOURCE["light"] and not is_missing
+    has_th = source == SOURCE_DHT and not is_missing
+    has_lux = source == SOURCE_LIGHT and not is_missing
+
+    # Mirrors cs370_record_valid() (src/common/record.h) beyond the CRC
+    # already checked above. The CRC only catches corruption after a
+    # record was written; it says nothing about whether the writer itself
+    # had a bug, since a buggy write is still self-consistent with its own
+    # CRC. Every record written by the real store already passed the C
+    # check before being stored, so a CRC-valid-but-invalid record here
+    # means a different or buggy writer, not ordinary disk corruption.
+    is_valid = (
+        source < SOURCE_COUNT
+        and not (flags & ~FLAGS_MASK)
+        and reserved == b"\x00\x00"
+        and math.isfinite(lux)
+        and lux >= 0.0
+        and (has_th or (temp_c == 0 and rh == 0))
+        and (has_lux or lux == 0.0)
+    )
+
     return Record(
         offset=offset,
         crc_ok=True,
+        is_valid=is_valid,
         seq=seq,
         source=source,
         wall_s=wall_s,
@@ -240,33 +268,59 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 def main(argv=None) -> int:
+    """Returns 1 if the directory is missing or unreadable, or if any
+    corruption was seen (a bad/too-short header, a bad-CRC or
+    structurally invalid record, a torn trailing record, or a segment
+    that vanished mid-scan) -- a caller scripting against this (the
+    evaluation, the end-to-end test) can tell a clean run from a
+    corrupted one without parsing stderr text. 0 otherwise."""
     args = parse_args(argv)
     data_dir = args.dir or default_data_dir()
     if not os.path.isdir(data_dir):
         print(f"dump_log: no such directory: {data_dir}", file=sys.stderr)
         return 1
 
+    try:
+        names = list_segments(data_dir)
+    except OSError as e:
+        print(f"dump_log: {e}", file=sys.stderr)
+        return 1
+
     want_source = NAME_TO_SOURCE[args.source] if args.source else None
-    for seg_name in list_segments(data_dir):
-        seg = read_segment(os.path.join(data_dir, seg_name))
+    problems = False
+    for seg_name in names:
+        try:
+            seg = read_segment(os.path.join(data_dir, seg_name))
+        except OSError as e:
+            # Deleted by the store's own rotation/retention between the
+            # listing above and this read, or otherwise unreadable:
+            # logged and counted, not a crash.
+            print(f"{seg_name}: {e}", file=sys.stderr)
+            problems = True
+            continue
+
         if seg.header is None:
             print(
                 f"{seg_name}: {seg.trailing_bytes} bytes, too short for a header, "
                 f"skipping file",
                 file=sys.stderr,
             )
+            problems = True
             continue
         if not seg.header.ok:
             print(f"{seg_name}: bad header (magic/CRC), skipping file", file=sys.stderr)
+            problems = True
             continue
         for r in seg.records:
-            if r.crc_ok:
-                if want_source is not None and r.source != want_source:
-                    continue
-                if args.since is not None and r.wall_s < args.since:
-                    continue
-            # A bad-CRC record is reported unconditionally: its source and
-            # wall_s can't be trusted, so filtering on them would hide it.
+            if not r.crc_ok or not r.is_valid:
+                problems = True
+            elif want_source is not None and r.source != want_source:
+                continue
+            elif args.since is not None and r.wall_s < args.since:
+                continue
+            # A bad-CRC or structurally invalid record is reported
+            # unconditionally: its fields can't be fully trusted, so
+            # filtering on them would hide it.
             print(_format_record(seg_name, r))
         if seg.trailing_bytes:
             print(
@@ -274,7 +328,8 @@ def main(argv=None) -> int:
                 f"whole record (torn write?)",
                 file=sys.stderr,
             )
-    return 0
+            problems = True
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":

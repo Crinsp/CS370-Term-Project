@@ -66,6 +66,55 @@ class DecodeRecordTests(unittest.TestCase):
         self.assertIsNone(r.temp_c)
         self.assertIsNone(r.rh)
         self.assertIsNone(r.lux)
+        self.assertFalse(r.is_valid)
+        self.assertEqual(r.labels(), "INVALID")
+
+    def test_well_formed_record_is_valid(self):
+        r = dl.decode_record(pack_record(seq=1, source=0, temp_c=200, rh=500))
+        self.assertTrue(r.is_valid)
+        self.assertEqual(r.labels(), "")
+
+
+class StructuralValidityTests(unittest.TestCase):
+    """A record can have a self-consistent CRC and still be wrong, if
+    whatever wrote it had a bug: the CRC only catches corruption after a
+    write, not a bad write in the first place. Mirrors
+    cs370_record_valid() (src/common/record.h) beyond the CRC."""
+
+    def test_unknown_flag_bit(self):
+        r = dl.decode_record(pack_record(source=0, flags=1 << 7))
+        self.assertTrue(r.crc_ok)
+        self.assertFalse(r.is_valid)
+        self.assertIn("INVALID", r.labels())
+
+    def test_nonzero_reserved(self):
+        body = struct.pack("<QIIfHhBB", 0, 1, 0, 0.0, 0, 0, 0, 0) + b"\x01\x00"
+        data = body + struct.pack("<I", zlib.crc32(body))
+        r = dl.decode_record(data)
+        self.assertTrue(r.crc_ok)
+        self.assertFalse(r.is_valid)
+
+    def test_negative_lux(self):
+        r = dl.decode_record(pack_record(source=1, lux=-1.0))
+        self.assertTrue(r.crc_ok)
+        self.assertFalse(r.is_valid)
+
+    def test_nan_lux(self):
+        r = dl.decode_record(pack_record(source=1, lux=float("nan")))
+        self.assertTrue(r.crc_ok)
+        self.assertFalse(r.is_valid)
+
+    def test_light_record_with_nonzero_dht_fields(self):
+        # The C side zero-fills temp_c/rh for a LIGHT record; a writer bug
+        # that didn't would still produce a self-consistent CRC.
+        r = dl.decode_record(pack_record(source=1, lux=1.0, temp_c=50, rh=50))
+        self.assertTrue(r.crc_ok)
+        self.assertFalse(r.is_valid)
+
+    def test_dht_record_with_nonzero_lux(self):
+        r = dl.decode_record(pack_record(source=0, temp_c=200, rh=500, lux=1.0))
+        self.assertTrue(r.crc_ok)
+        self.assertFalse(r.is_valid)
 
 
 class FlagLabelTests(unittest.TestCase):
@@ -223,7 +272,7 @@ class MainCliTests(unittest.TestCase):
             # record is excluded by both filters, but the bad record (whose
             # source/wall_s can't be trusted) still must not be hidden.
             rc, output = self.run_main(d, ["--source", "light", "--since", "9999999999"])
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 1)  # a bad CRC was found
             self.assertIn("BAD CRC", output)
             self.assertNotIn("seq=1", output)
 
@@ -241,6 +290,60 @@ class MainCliTests(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertIn("FAKE", lines[0])
             self.assertIn("MISSING", lines[1])
+
+    def test_too_short_header_is_reported_and_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "seg-1-0.cs370"), "wb") as f:
+                f.write(b"\x00" * 10)
+            rc, output = self.run_main(d)
+            self.assertEqual(rc, 1)
+            self.assertEqual(output, "")  # nothing decodable; the report is on stderr
+
+    def test_bad_header_is_reported_and_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = bytearray(pack_header(boot_id=1))
+            data[0] ^= 0xFF  # corrupt the magic
+            data += pack_record(seq=1, source=1, lux=1.0)
+            with open(os.path.join(d, "seg-1-0.cs370"), "wb") as f:
+                f.write(bytes(data))
+            rc, output = self.run_main(d)
+            self.assertEqual(rc, 1)
+            self.assertEqual(output, "")  # the file is skipped entirely, records included
+
+    def test_clean_log_is_exit_code_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = pack_header(boot_id=1) + pack_record(seq=1, source=1, lux=1.0)
+            with open(os.path.join(d, "seg-1-0.cs370"), "wb") as f:
+                f.write(data)
+            rc, _ = self.run_main(d)
+            self.assertEqual(rc, 0)
+
+    def test_listdir_failure_is_logged_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(dl, "list_segments", side_effect=OSError("boom")):
+                rc, _ = self.run_main(d)
+            self.assertEqual(rc, 1)
+
+    def test_segment_vanishing_mid_scan_is_logged_not_a_crash(self):
+        """A segment can be deleted by the store's own rotation/retention
+        (#27) between list_segments() and read_segment(): this must be
+        logged and counted, not a traceback."""
+        with tempfile.TemporaryDirectory() as d:
+            data = pack_header(boot_id=1) + pack_record(seq=1, source=1, lux=1.0)
+            with open(os.path.join(d, "seg-1-0.cs370"), "wb") as f:
+                f.write(data)
+
+            real_read_segment = dl.read_segment
+
+            def flaky(path):
+                if os.path.basename(path) == "seg-1-0.cs370":
+                    raise FileNotFoundError(2, "No such file or directory")
+                return real_read_segment(path)
+
+            with mock.patch.object(dl, "read_segment", side_effect=flaky):
+                rc, output = self.run_main(d)
+            self.assertEqual(rc, 1)
+            self.assertEqual(output, "")
 
 
 if __name__ == "__main__":
