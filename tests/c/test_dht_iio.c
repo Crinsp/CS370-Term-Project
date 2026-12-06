@@ -4,6 +4,7 @@
  * device dir with a "name" file and in_temp_input/in_humidityrelative_input
  * channel files, built and torn down by each test case.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -72,17 +73,37 @@ static void make_device(const char *dir_name, const char *dev_name, const char *
         write_file(path, rh);
 }
 
-/* Removes every file in dir, then dir, recursing one level (device
- * subdirs); deep enough for the trees these tests build. */
+/* Recursively removes dir and everything under it, built by this file's
+ * own use_case()/make_device() calls. A manual opendir/unlink/rmdir walk
+ * avoids a shell and its quoting rules; these trees are shallow (one
+ * level of device subdirs), so recursion depth is not a concern. */
 static void remove_tree(const char *dir)
 {
-    char cmd[PATH_MAX + 16];
+    DIR *d = opendir(dir);
+    struct dirent *e;
 
-    /* A plain recursive delete of a tree this small and test-owned is
-     * simplest here; everything under dir was created by this file. */
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    if (system(cmd) != 0)
-        fprintf(stderr, "cleanup failed: %s\n", cmd);
+    if (!d) {
+        perror("remove_tree opendir");
+        return;
+    }
+    while ((e = readdir(d)) != NULL) {
+        char path[PATH_MAX];
+        struct stat st;
+
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) >= (int)sizeof(path))
+            continue;
+        if (lstat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+            remove_tree(path);
+        else if (unlink(path) != 0)
+            perror("remove_tree unlink");
+    }
+    closedir(d);
+    if (rmdir(dir) != 0)
+        perror("remove_tree rmdir");
 }
 
 /* A device whose name starts with "dht11" (the real one is "dht11@4", the
@@ -144,7 +165,8 @@ static void test_base_dir_missing(void)
 
     use_case("basemissing");
     snprintf(missing, sizeof(missing), "%s/does-not-exist", case_dir);
-    CHECK(dht_iio_find(dir, sizeof(dir), missing) == -1);
+    errno = 0;
+    CHECK(dht_iio_find(dir, sizeof(dir), missing) == -1 && errno == ENOENT);
     remove_tree(case_dir);
 }
 
@@ -162,30 +184,37 @@ static void test_failed_reads(void)
 
     make_device("missing-temp", "dht11@4\n", NULL, "46000\n");
     snprintf(dir, sizeof(dir), "%s/missing-temp", case_dir);
-    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == ENOENT);
 
     make_device("missing-rh", "dht11@4\n", "19800\n", NULL);
     snprintf(dir, sizeof(dir), "%s/missing-rh", case_dir);
-    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == ENOENT);
 
     make_device("empty", "dht11@4\n", "", "46000\n");
     snprintf(dir, sizeof(dir), "%s/empty", case_dir);
-    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == EINVAL);
 
     make_device("garbage", "dht11@4\n", "not-a-number\n", "46000\n");
     snprintf(dir, sizeof(dir), "%s/garbage", case_dir);
-    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == EINVAL);
 
     make_device("trailing-junk", "dht11@4\n", "19800 extra\n", "46000\n");
     snprintf(dir, sizeof(dir), "%s/trailing-junk", case_dir);
-    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == EINVAL);
 
     make_device("unreadable", "dht11@4\n", "19800\n", "46000\n");
     snprintf(dir, sizeof(dir), "%s/unreadable/in_temp_input", case_dir);
     CHECK(chmod(dir, 0000) == 0);
     snprintf(dir, sizeof(dir), "%s/unreadable", case_dir);
-    if (geteuid() != 0) /* root ignores the permission bit */
-        CHECK(dht_iio_read(dir, &temp_c, &rh) == -1);
+    if (geteuid() != 0) { /* root ignores the permission bit */
+        errno = 0;
+        CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == EACCES);
+    }
 
     remove_tree(case_dir);
 }

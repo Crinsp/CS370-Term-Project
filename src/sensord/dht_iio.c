@@ -12,9 +12,11 @@
 
 /* Reads a whole small text file into buf (NUL-terminated), trimming a
  * trailing newline/carriage return. Returns 0, or -1 with errno set: from
- * fopen() if the file does not exist or is not readable, or EIO if fread()
- * itself failed (not merely short: an empty file is not an error here,
- * the caller's parser rejects empty content on its own terms). */
+ * fopen() if the file does not exist or is not readable, or whatever the
+ * failing read left it as (e.g. the dht11 driver's own ETIMEDOUT/EIO),
+ * falling back to EIO only if the read somehow left errno at 0 (not
+ * merely short: an empty file is not an error here, the caller's parser
+ * rejects empty content on its own terms). */
 static int read_small_file(const char *path, char *buf, size_t len)
 {
     FILE *f = fopen(path, "r");
@@ -24,8 +26,10 @@ static int read_small_file(const char *path, char *buf, size_t len)
         return -1;
     n = fread(buf, 1, len - 1, f);
     if (n == 0 && ferror(f)) {
+        int e = errno ? errno : EIO;
+
         fclose(f);
-        errno = EIO;
+        errno = e;
         return -1;
     }
     fclose(f);
@@ -43,12 +47,19 @@ int dht_iio_find(char *dir, size_t len, const char *base_dir)
     if (!d)
         return -1; /* errno set by opendir(); base_dir itself is unusable */
 
-    /* readdir() returns NULL both at end-of-directory and on error,
-     * distinguished only by whether it left errno set; reset it first so
-     * a stale value from an earlier call cannot be mistaken for one. */
-    errno = 0;
-    while ((e = readdir(d)) != NULL) {
+    for (;;) {
         char name_path[PATH_MAX], name[128];
+
+        /* readdir() returns NULL both at end-of-directory and on error,
+         * distinguished only by whether it left errno set; reset it
+         * right at the call so a failure from a candidate skipped in an
+         * earlier iteration below (e.g. a missing "name" file, which
+         * leaves errno == ENOENT from that fopen) is never mistaken for
+         * one from readdir() itself. */
+        errno = 0;
+        e = readdir(d);
+        if (!e)
+            break;
 
         if (e->d_name[0] == '.')
             continue;

@@ -4,6 +4,7 @@
  * run dir and is printed if that case fails. Tests send SIGUSR1 and wait
  * for the heartbeat line instead of sleeping where they can.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -61,15 +62,37 @@ static void use_run_dir(const char *name)
 }
 
 /* Removes a fake-iio-tree subdirectory a dht test built under run_dir, so
- * finish_run_dir()'s rmdir(run_dir) finds it empty. A plain recursive
- * delete is fine for a tree this small that the test itself created. */
+ * finish_run_dir()'s rmdir(run_dir) finds it empty. A manual
+ * opendir/unlink/rmdir walk avoids a shell and its quoting rules; these
+ * trees are shallow (one level of device subdirs), so recursion depth is
+ * not a concern. */
 static void remove_tree(const char *dir)
 {
-    char cmd[PATH_MAX + 16];
+    DIR *d = opendir(dir);
+    struct dirent *e;
 
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    if (system(cmd) != 0)
-        fprintf(stderr, "cleanup failed: %s\n", cmd);
+    if (!d) {
+        perror("remove_tree opendir");
+        return;
+    }
+    while ((e = readdir(d)) != NULL) {
+        char path[PATH_MAX];
+        struct stat st;
+
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) >= (int)sizeof(path))
+            continue;
+        if (lstat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode))
+            remove_tree(path);
+        else if (unlink(path) != 0)
+            perror("remove_tree unlink");
+    }
+    closedir(d);
+    if (rmdir(dir) != 0)
+        perror("remove_tree rmdir");
 }
 
 static void finish_run_dir(int failures_before)

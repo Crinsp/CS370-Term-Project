@@ -60,6 +60,7 @@
 #define NS_PER_S     1000000000ull
 #define HEARTBEAT_NS (30ull * NS_PER_S) /* CLAUDE.md: heartbeat within 60 s */
 #define DROP_LOG_NS  (10ull * NS_PER_S) /* at most one drop line per 10 s */
+#define DHT_PERIOD_NS (2ull * NS_PER_S) /* 0.5 Hz, docs/DESIGN.md */
 #define FAKE_PI      3.14159265358979323846
 
 /* Fake generator bounds (docs/DESIGN.md's SUSPECT ranges give plenty of
@@ -82,20 +83,21 @@
 /* Real DHT11 SUSPECT bounds (docs/DESIGN.md section 4), in record.h's x10
  * units: implausible absolute value, or too large a jump from the
  * previous sample. */
-#define DHT_SUSPECT_TEMP_LO_X10    0   /* 0 degC */
-#define DHT_SUSPECT_TEMP_HI_X10  500   /* 50 degC */
-#define DHT_SUSPECT_RH_LO_X10    200   /* 20 %RH */
-#define DHT_SUSPECT_RH_HI_X10    900   /* 90 %RH */
-#define DHT_SUSPECT_TEMP_STEP_X10 50   /* 5 degC */
-#define DHT_SUSPECT_RH_STEP_X10  200   /* 20 %RH */
+#define DHT_SUSPECT_TEMP_LO_X10     0   /* 0 degC */
+#define DHT_SUSPECT_TEMP_HI_X10   500   /* 50 degC */
+#define DHT_SUSPECT_RH_LO_X10     200   /* 20 %RH */
+#define DHT_SUSPECT_RH_HI_X10     900   /* 90 %RH */
+#define DHT_SUSPECT_TEMP_STEP_X10  50   /* 5 degC */
+#define DHT_SUSPECT_RH_STEP_X10   200   /* 20 %RH */
 
 /* After this many consecutive misses, forget the last-known reading
  * rather than compare the next good one against it: a real change across
  * a long outage would otherwise get flagged SUSPECT by the rate-of-change
  * check for no reason, right when the data finally starts flowing again.
- * Default matches DESIGN.md's 60 s DEAD threshold at the DHT period (2 s).
- * CS370_DHT_MISS_FORGET overrides it for tests. */
-#define DHT_MISS_FORGET_DEFAULT 30u
+ * Expressed in sample periods from DESIGN.md's 60 s DEAD threshold over
+ * DHT_PERIOD_NS, so the two can't quietly drift apart. CS370_DHT_MISS_FORGET
+ * overrides it for tests. */
+#define DHT_MISS_FORGET_DEFAULT ((uint32_t)(60ull * NS_PER_S / DHT_PERIOD_NS))
 
 enum { SLOT_SIG, SLOT_HUB, POLL_MAX };
 
@@ -107,7 +109,7 @@ struct source_cfg {
 };
 
 static const struct source_cfg SOURCES[] = {
-    {"dht", CS370_SOURCE_DHT, 2 * NS_PER_S},      /* 0.5 Hz */
+    {"dht", CS370_SOURCE_DHT, DHT_PERIOD_NS},     /* 0.5 Hz */
     {"light", CS370_SOURCE_LIGHT, NS_PER_S / 2},  /* 2 Hz */
 };
 
@@ -379,7 +381,13 @@ static int dht_suspect(const struct sensord *s, int16_t temp_c, uint16_t rh)
  * because it is compared against a reading from before the gap. A
  * successful read updates the last-known values unconditionally (used by
  * dht_suspect()'s rate-of-change check on the next call), whether or not
- * this one was itself SUSPECT. */
+ * this one was itself SUSPECT.
+ *
+ * dht_iio_read() is a blocking sysfs read, called here from inside the
+ * daemon's poll loop: the kernel dht11 driver can take tens of ms to
+ * answer, which delays SIGTERM handling and hub servicing by about that
+ * much. Acceptable at the DHT's 2 s period; not something a 2 Hz source
+ * sharing this code path could get away with. */
 static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
 {
     int16_t temp_c;
@@ -403,6 +411,8 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
         cs370_record_seal(r);
         return;
     }
+    if (s->dht_miss_streak > 0)
+        fprintf(stderr, "dht recovered after n=%" PRIu32 " misses\n", s->dht_miss_streak);
     s->dht_miss_streak = 0;
     r->temp_c = temp_c;
     r->rh = rh;
