@@ -70,6 +70,7 @@ DONE_FILE="$STATE_DIR/DONE"
 RESULTS_FILE="$STATE_DIR/results.csv"
 
 mkdir -p "$STATE_DIR"
+chmod 755 "$STATE_DIR"  # traversable by others regardless of root's umask; see atomic_write's chmod for the files inside it
 
 now_s() { date +%s; }
 # CLOCK_MONOTONIC, same clock domain as records' mono_ns (src/common/record.h)
@@ -117,6 +118,14 @@ atomic_write() {
     local path="$1" content="$2" dir tmp
     dir="$(dirname "$path")"
     tmp="$(mktemp "$dir/.tmp.XXXXXX")"
+    # mktemp creates with mode 0600 regardless of umask (deliberately, for
+    # a general-purpose temp file). This service runs as root (needs
+    # /proc/sysrq-trigger), so without this chmod every file it writes --
+    # state and results.csv alike -- is unreadable by anyone else,
+    # including whoever (or whatever) wants to read the results back
+    # after the run. Not a secret: just durability-test timestamps and
+    # loss windows.
+    chmod 644 "$tmp"
     printf '%s' "$content" > "$tmp"
     fsync_path "$tmp"
     mv -f "$tmp" "$path"
