@@ -60,6 +60,18 @@ static void use_run_dir(const char *name)
     snprintf(log_path, sizeof(log_path), "%s/sensord.log", run_dir);
 }
 
+/* Removes a fake-iio-tree subdirectory a dht test built under run_dir, so
+ * finish_run_dir()'s rmdir(run_dir) finds it empty. A plain recursive
+ * delete is fine for a tree this small that the test itself created. */
+static void remove_tree(const char *dir)
+{
+    char cmd[PATH_MAX + 16];
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (system(cmd) != 0)
+        fprintf(stderr, "cleanup failed: %s\n", cmd);
+}
+
 static void finish_run_dir(int failures_before)
 {
     if (failures != failures_before) {
@@ -445,9 +457,10 @@ static void test_bad_args(void)
     finish_run_dir(before);
 }
 
-/* CS370_FAKE_SENSORS=0: real hardware is not implemented yet, so sensord
- * says so and exits 1 instead of silently doing nothing or crashing. No
- * hub.sock is ever created (it exits before touching the run dir at all). */
+/* CS370_FAKE_SENSORS=0: light's real backend is not implemented yet (only
+ * dht has one, dht_iio.c), so sensord says so and exits 1 instead of
+ * silently doing nothing or crashing. No hub.sock is ever created (it
+ * exits before touching the run dir at all). */
 static void test_real_not_implemented(void)
 {
     int before = failures;
@@ -455,12 +468,134 @@ static void test_real_not_implemented(void)
 
     use_run_dir("real-unimpl");
     setenv("CS370_FAKE_SENSORS", "0", 1);
+    pid = start_sensord("light");
+    CHECK(pid > 0);
+    if (pid > 0)
+        CHECK(wait_exit(pid, 3000) == 1);
+    CHECK(access(hub_sock, F_OK) != 0);
+    CHECK(log_has("sensord light: hardware not implemented yet"));
+    finish_run_dir(before);
+}
+
+/* CS370_FAKE_SENSORS=0 for dht with no matching iio device (CS370_DHT_IIO_BASE
+ * points at an empty temp dir, standing in for a Pi with no dht11 overlay
+ * loaded): sensord logs the exact failure-mode-table line and exits 1,
+ * same as light's "not implemented" case, before ever creating hub.sock. */
+static void test_dht_real_no_device(void)
+{
+    int before = failures;
+    char iio_base[300];
+    pid_t pid;
+
+    use_run_dir("dht-no-device");
+    snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
+    if (mkdir(iio_base, 0700) != 0)
+        perror("mkdir iio_base");
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_DHT_IIO_BASE", iio_base, 1);
     pid = start_sensord("dht");
     CHECK(pid > 0);
     if (pid > 0)
         CHECK(wait_exit(pid, 3000) == 1);
     CHECK(access(hub_sock, F_OK) != 0);
-    CHECK(log_has("sensord dht: hardware not implemented yet"));
+    CHECK(log_has("sensord dht no iio device"));
+    unsetenv("CS370_DHT_IIO_BASE");
+    remove_tree(iio_base);
+    finish_run_dir(before);
+}
+
+/* CS370_FAKE_SENSORS=0 for dht with a fake iio tree standing in for a real
+ * dht11@4 device: readings flow end to end (non-FAKE, valid, consecutive
+ * seq) to the hub exactly as the fake-sensor tests already check for the
+ * fake path, proving the real backend is wired into the same pipeline. A
+ * channel file that starts failing (removed mid-run, as a real unplug
+ * would show up) becomes MISSING records instead of stopping the daemon. */
+static void test_dht_real_end_to_end(void)
+{
+    int before = failures;
+    char iio_base[300], dev_dir[340], path[380];
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
+    FILE *f;
+
+    use_run_dir("dht-real");
+    snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
+    snprintf(dev_dir, sizeof(dev_dir), "%s/iio:device0", iio_base);
+    if (mkdir(iio_base, 0700) != 0 || mkdir(dev_dir, 0700) != 0)
+        perror("mkdir fake iio tree");
+    snprintf(path, sizeof(path), "%s/name", dev_dir);
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("dht11@4\n", f);
+        fclose(f);
+    }
+    snprintf(path, sizeof(path), "%s/in_temp_input", dev_dir);
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("19800\n", f); /* 19.8 degC: real Pi evidence, DESIGN.md section 5 */
+        fclose(f);
+    }
+    snprintf(path, sizeof(path), "%s/in_humidityrelative_input", dev_dir);
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("46000\n", f); /* 46 %RH */
+        fclose(f);
+    }
+
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_DHT_IIO_BASE", iio_base, 1);
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    int rc = recv_timeout(fds[1], &r, 5000);
+    CHECK(rc == 1);
+    if (rc == 1) {
+        CHECK(cs370_record_valid(&r));
+        CHECK(!(r.flags & CS370_FLAG_FAKE));
+        CHECK(!(r.flags & (CS370_FLAG_MISSING | CS370_FLAG_SUSPECT)));
+        CHECK(r.source == CS370_SOURCE_DHT);
+        CHECK(r.temp_c == 198);
+        CHECK(r.rh == 460);
+        CHECK(r.seq == 0);
+    }
+
+    /* The sensor "unplugs": the temp channel file disappears. The next
+     * sample becomes MISSING, not a crash or a stuck daemon. */
+    snprintf(path, sizeof(path), "%s/in_temp_input", dev_dir);
+    CHECK(unlink(path) == 0);
+    rc = recv_timeout(fds[1], &r, 5000);
+    CHECK(rc == 1);
+    if (rc == 1) {
+        CHECK(cs370_record_valid(&r));
+        CHECK(r.flags & CS370_FLAG_MISSING);
+        CHECK(r.temp_c == 0 && r.rh == 0);
+        CHECK(r.seq == 1);
+    }
+    CHECK(log_has("dht miss n=1"));
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
+    unsetenv("CS370_DHT_IIO_BASE");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    remove_tree(iio_base);
     finish_run_dir(before);
 }
 
@@ -517,6 +652,8 @@ int main(void)
     test_clean_exit_no_hub();
     test_bad_args();
     test_real_not_implemented();
+    test_dht_real_no_device();
+    test_dht_real_end_to_end();
     test_drop_log_debounce();
 
     if (rmdir(base) != 0)
