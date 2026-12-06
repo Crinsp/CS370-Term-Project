@@ -19,7 +19,8 @@
  * reconnect timer and signal handling together.
  *
  * Signals: SIGTERM/SIGINT stop it; SIGUSR1 prints a heartbeat line now.
- * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock failure.
+ * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock failure
+ * (including POLLNVAL on the signal pipe or listener).
  *
  * File layout (each section only uses what is defined above it):
  *   1. constants and types   4. status logging        7. poll loop
@@ -326,9 +327,18 @@ static void store_try_connect(struct hub *h, uint64_t now)
  *   message (n == 1 or
  *   EMSGSIZE)            -> unexpected data, logged and ignored
  *   EAGAIN/EINTR         -> nothing to do
- * POLLOUT means the store's socket has room again, so queued records resume. */
+ * POLLOUT means the store's socket has room again, so queued records resume.
+ * POLLNVAL means store_fd is not an open fd at all. poll() would report it
+ * again on every round and nothing else would clear it, so the hub would spin
+ * (issue #42). The fd is forgotten without close(), since there is nothing
+ * open to close, and the loss goes through store_lost() like any other. */
 static void handle_store(struct hub *h, short revents, uint64_t now)
 {
+    if (revents & POLLNVAL) {
+        h->store_fd = -1;
+        store_lost(h, "invalid fd (POLLNVAL)", now);
+        return;
+    }
     if (revents & (POLLIN | POLLHUP | POLLERR)) {
         struct cs370_record junk;
         int n = cs370_recv_record(h->store_fd, &junk);
@@ -497,7 +507,12 @@ static int poll_timeout_ms(const struct hub *h, uint64_t now)
  * client data, new connections, the store reconnect timer, the heartbeat
  * timer. Returns 0 after a stop signal (having made a best-effort flush and
  * logged anything undelivered), 1 on a listener or poll() failure. A poll()
- * interrupted by a signal (EINTR) simply starts the round again. */
+ * interrupted by a signal (EINTR) simply starts the round again.
+ *
+ * POLLNVAL (the fd is not open) would repeat on every round and spin the loop
+ * (issue #42): on the signal pipe or the listener it is fatal (exit 1, the
+ * supervisor restarts us); on a client the slot is forgotten without close();
+ * on the store see handle_store(). */
 static int hub_run(struct hub *h)
 {
     struct pollset ps;
@@ -523,13 +538,24 @@ static int hub_run(struct hub *h)
         }
         now = now_ns();
 
+        if ((ps.pfd[SLOT_SIG].revents | ps.pfd[SLOT_LISTEN].revents) & POLLNVAL) {
+            fprintf(stderr, "hub: %s fd invalid (POLLNVAL), exiting\n",
+                    (ps.pfd[SLOT_SIG].revents & POLLNVAL) ? "signal pipe" : "listener");
+            return 1;
+        }
         if ((ps.pfd[SLOT_SIG].revents & POLLIN) && handle_signals(h, now))
             break;
         if (ps.store_idx >= 0 && ps.pfd[ps.store_idx].revents)
             handle_store(h, ps.pfd[ps.store_idx].revents, now);
-        for (int k = ps.first_client; k < ps.nfds; k++)
-            if (ps.pfd[k].revents)
+        for (int k = ps.first_client; k < ps.nfds; k++) {
+            if (ps.pfd[k].revents & POLLNVAL) {
+                fprintf(stderr, "hub client fd=%d invalid (POLLNVAL), dropping\n",
+                        ps.pfd[k].fd);
+                h->clients[ps.slot_at[k]] = -1; /* not open: nothing to close */
+            } else if (ps.pfd[k].revents) {
                 handle_client(h, ps.slot_at[k], now);
+            }
+        }
         if (ps.pfd[SLOT_LISTEN].revents & POLLIN)
             handle_accept(h);
         if (h->store_fd < 0 && now >= h->next_connect_ns)
