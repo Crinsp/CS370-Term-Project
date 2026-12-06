@@ -445,6 +445,64 @@ static void test_bad_args(void)
     finish_run_dir(before);
 }
 
+/* CS370_FAKE_SENSORS=0: real hardware is not implemented yet, so sensord
+ * says so and exits 1 instead of silently doing nothing or crashing. No
+ * hub.sock is ever created (it exits before touching the run dir at all). */
+static void test_real_not_implemented(void)
+{
+    int before = failures;
+    pid_t pid;
+
+    use_run_dir("real-unimpl");
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    if (pid > 0)
+        CHECK(wait_exit(pid, 3000) == 1);
+    CHECK(access(hub_sock, F_OK) != 0);
+    CHECK(log_has("sensord dht: hardware not implemented yet"));
+    finish_run_dir(before);
+}
+
+/* With the hub down the whole time, drops pile up (light at 2 Hz gives
+ * ~24 over 12 s) but the "hub lost, dropped=" line is debounced to at most
+ * one per DROP_LOG_NS (10 s): one right after the first drop, not one per
+ * drop. */
+static void test_drop_log_debounce(void)
+{
+    int before = failures;
+    int fds[2] = {-1, -1};
+    pid_t pid = -1;
+
+    use_run_dir("drop-debounce");
+    pid = start_sensord("light");
+    CHECK(pid > 0);
+    if (pid <= 0)
+        goto out;
+    CHECK(wait_log("sensord light start hub=", 3000));
+
+    sleep_ms(12000);
+    CHECK(log_has("sensord light hub lost, dropped="));
+    CHECK(log_count("sensord light hub lost, dropped=") <= 2);
+
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] >= 0)
+        fds[1] = accept_timeout(fds[0], 10000);
+    CHECK(fds[1] >= 0);
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    finish_run_dir(before);
+}
+
 int main(void)
 {
     if (!mkdtemp(base)) {
@@ -458,6 +516,8 @@ int main(void)
     test_hub_restart();
     test_clean_exit_no_hub();
     test_bad_args();
+    test_real_not_implemented();
+    test_drop_log_debounce();
 
     if (rmdir(base) != 0)
         perror("rmdir test dir");

@@ -52,9 +52,22 @@
  * ---------------------------------------------------------------------- */
 
 #define NS_PER_MS    1000000ull
-#define HEARTBEAT_NS (30ull * 1000000000ull) /* CLAUDE.md: heartbeat within 60 s */
-#define DROP_LOG_NS  (10ull * 1000000000ull) /* at most one drop line per 10 s */
+#define NS_PER_S     1000000000ull
+#define HEARTBEAT_NS (30ull * NS_PER_S) /* CLAUDE.md: heartbeat within 60 s */
+#define DROP_LOG_NS  (10ull * NS_PER_S) /* at most one drop line per 10 s */
 #define FAKE_PI      3.14159265358979323846
+
+/* Fake generator bounds (docs/DESIGN.md's SUSPECT ranges give plenty of
+ * headroom; these stay comfortably inside them): DHT11 temp/RH drift by at
+ * most one step per sample, and lux follows a 0..MAX daylight curve. */
+#define FAKE_TEMP_LO_C      18.0
+#define FAKE_TEMP_HI_C      32.0
+#define FAKE_TEMP_STEP_C     0.3
+#define FAKE_RH_LO_PCT      30.0
+#define FAKE_RH_HI_PCT      85.0
+#define FAKE_RH_STEP_PCT     1.0
+#define FAKE_LUX_MAX       400.0
+#define FAKE_LUX_NOISE_MAX   5.0
 
 enum { SLOT_SIG, SLOT_HUB, POLL_MAX };
 
@@ -66,8 +79,8 @@ struct source_cfg {
 };
 
 static const struct source_cfg SOURCES[] = {
-    {"dht", CS370_SOURCE_DHT, 2000000000ull},  /* 0.5 Hz */
-    {"light", CS370_SOURCE_LIGHT, 500000000ull}, /* 2 Hz */
+    {"dht", CS370_SOURCE_DHT, 2 * NS_PER_S},      /* 0.5 Hz */
+    {"light", CS370_SOURCE_LIGHT, NS_PER_S / 2},  /* 2 Hz */
 };
 
 /* All sensord state. hub_fd is -1 when unset, so cleanup can close whatever
@@ -82,9 +95,9 @@ struct sensord {
     uint64_t last_drop_log_ns;  /* when the drop total was last logged */
     uint64_t logged_dropped;    /* the drop total that line reported */
     uint64_t dropped;           /* samples that never reached the hub */
-    uint64_t sent;               /* samples delivered to the hub */
-    uint32_t seq;                /* per-source sequence number */
-    double fake_temp_c;          /* DHT fake state: drifts slowly like a real room */
+    uint64_t sent;              /* samples delivered to the hub */
+    uint32_t seq;               /* per-source sequence number */
+    double fake_temp_c;         /* DHT fake state: drifts slowly like a real room */
     double fake_rh;
     char hub_path[PATH_MAX];
 };
@@ -219,12 +232,15 @@ static double fake_lux(uint32_t wall)
     struct tm tmv;
     double hour, daylight;
 
-    localtime_r(&t, &tmv);
-    hour = tmv.tm_hour + tmv.tm_min / 60.0;
+    /* A failure would leave tmv uninitialized; fall back to midday rather
+     * than compute from garbage. Not logged: it would fire at the sample
+     * rate (up to 2 Hz), and this is effectively unreachable (a valid
+     * time_t with no usable timezone data). */
+    hour = localtime_r(&t, &tmv) != NULL ? tmv.tm_hour + tmv.tm_min / 60.0 : 12.0;
     daylight = sin((hour - 6.0) / 12.0 * FAKE_PI);
     if (daylight < 0.0)
         daylight = 0.0;
-    return daylight * 400.0 + frand(0.0, 5.0);
+    return daylight * FAKE_LUX_MAX + frand(0.0, FAKE_LUX_NOISE_MAX);
 }
 
 /* Fills r with a sealed fake record for s->src, zero-filled per record.h's
@@ -238,8 +254,8 @@ static void fake_sample(struct sensord *s, struct cs370_record *r, uint64_t mono
     r->source = (uint8_t)s->src->id;
     r->flags = CS370_FLAG_FAKE;
     if (s->src->id == CS370_SOURCE_DHT) {
-        s->fake_temp_c = drift(s->fake_temp_c, 0.3, 18.0, 32.0);
-        s->fake_rh = drift(s->fake_rh, 1.0, 30.0, 85.0);
+        s->fake_temp_c = drift(s->fake_temp_c, FAKE_TEMP_STEP_C, FAKE_TEMP_LO_C, FAKE_TEMP_HI_C);
+        s->fake_rh = drift(s->fake_rh, FAKE_RH_STEP_PCT, FAKE_RH_LO_PCT, FAKE_RH_HI_PCT);
         r->temp_c = (int16_t)lround(s->fake_temp_c * 10.0);
         r->rh = (uint16_t)lround(s->fake_rh * 10.0);
     } else {
@@ -270,7 +286,7 @@ static void log_drops(struct sensord *s, uint64_t now, int force)
 
 static void heartbeat(struct sensord *s, uint64_t now)
 {
-    fprintf(stderr, "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s\n",
+    fprintf(stderr, "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=1\n",
             s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down");
     s->next_heartbeat_ns = now + HEARTBEAT_NS;
 }
@@ -346,20 +362,21 @@ static void handle_hub_readable(struct sensord *s, uint64_t now)
     struct cs370_record junk;
     int n = cs370_recv_record(s->hub_fd, &junk);
 
+    if (n == 1) {
+        fprintf(stderr, "sensord %s hub sent unexpected data, ignored\n", s->src->name);
+        return;
+    }
     if (n == 0) {
         hub_lost(s, now);
         return;
     }
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-            return;
-        if (errno != EMSGSIZE) {
-            hub_lost(s, now);
-            return;
-        }
-    }
-    if (n == 1 || (n < 0 && errno == EMSGSIZE))
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        return;
+    if (errno == EMSGSIZE) {
         fprintf(stderr, "sensord %s hub sent unexpected data, ignored\n", s->src->name);
+        return;
+    }
+    hub_lost(s, now);
 }
 
 /* Takes one sample and either delivers it or drops it. seq always advances,
@@ -399,6 +416,23 @@ static void take_sample(struct sensord *s, uint64_t now)
     }
 }
 
+/* Takes the sample(s) due by now. Normally that is at most one: the next
+ * one is simply rescheduled a period ahead. But if the process stalled
+ * (SIGSTOP, a scheduling or load spike) for more than a full period, do not
+ * burst out a backlog of samples that would all carry the same mono_ns (and
+ * inflate `dropped` while the hub happens to be down): take exactly one
+ * sample now and resynchronize the schedule to it, so the stall costs one
+ * sample's worth of gap, not a flood. */
+static void take_due_samples(struct sensord *s, uint64_t now)
+{
+    if (now < s->next_sample_ns)
+        return;
+    if (now - s->next_sample_ns >= s->src->period_ns)
+        s->next_sample_ns = now;
+    take_sample(s, now);
+    s->next_sample_ns += s->src->period_ns;
+}
+
 /* ------------------------------------------------------------------------
  * 7. Poll loop
  * ---------------------------------------------------------------------- */
@@ -428,7 +462,7 @@ static int sensord_run(struct sensord *s)
     struct pollfd pfd[POLL_MAX];
     uint64_t now;
 
-    fprintf(stderr, "sensord %s start hub=%s\n", s->src->name, s->hub_path);
+    fprintf(stderr, "sensord %s start hub=%s fake=1\n", s->src->name, s->hub_path);
     now = now_ns();
     s->next_sample_ns = now;
     heartbeat(s, now);
@@ -453,10 +487,7 @@ static int sensord_run(struct sensord *s)
             break;
         if (nfds > SLOT_HUB && pfd[SLOT_HUB].revents)
             handle_hub_readable(s, now);
-        while (now >= s->next_sample_ns) {
-            take_sample(s, now);
-            s->next_sample_ns += s->src->period_ns;
-        }
+        take_due_samples(s, now);
         if (s->hub_fd < 0 && now >= s->next_connect_ns)
             try_connect(s, now);
         if (now >= s->next_heartbeat_ns)
