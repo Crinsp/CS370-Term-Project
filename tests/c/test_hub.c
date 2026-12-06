@@ -383,6 +383,63 @@ out:
     finish_run_dir(before);
 }
 
+/* Sends n records with a broken CRC. */
+static void send_bad_crc(int fd, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        struct cs370_record r = rec(1000 + i);
+        r.crc32 ^= 1;
+        CHECK(cs370_send_record(fd, &r) == 0);
+    }
+}
+
+/* Issue #41: a client flooding invalid records. 15 in a row are rejected but
+ * the client stays (a valid record still gets through and resets its run);
+ * only 8 reject lines are printed per 10 s window, the rest are summed up
+ * when the window ends; 16 in a row get the client disconnected. */
+static void test_reject_flood(void)
+{
+    int before = failures;
+    int fds[3] = {-1, -1, -1}; /* store listener, store conn, client */
+    struct cs370_record r;
+    pid_t pid = -1;
+
+    use_run_dir("reject-flood");
+    fds[0] = cs370_listen(store_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    pid = start_hub();
+    fds[2] = connect_hub();
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(pid > 0 && fds[1] >= 0 && fds[2] >= 0);
+    if (pid <= 0 || fds[1] < 0 || fds[2] < 0)
+        goto out;
+
+    send_bad_crc(fds[2], 15);
+    send_range(fds[2], 0, 1);
+    expect_range(fds[1], 0, 1); /* still connected after 15 */
+    CHECK(log_count("hub reject src=") == 8);
+
+    send_bad_crc(fds[2], 16);
+    CHECK(recv_timeout(fds[2], &r, 3000) == 0); /* hub closed it */
+    CHECK(log_has("closing after 16 consecutive rejects"));
+    CHECK(log_count("hub reject src=") == 8);
+
+    /* 31 rejects, 8 printed: the window's end reports the other 23. */
+    CHECK(wait_log("hub reject suppressed n=23 in last 10 s\n", 12000));
+    kill(pid, SIGUSR1);
+    CHECK(wait_log("rejected=31 ", 1000));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    close_all(fds, 3);
+    finish_run_dir(before);
+}
+
 /* Store not up yet: records wait in the queue and arrive in order once the
  * store starts and the hub's backoff retry connects. */
 static void test_store_late(void)
@@ -879,6 +936,7 @@ int main(void)
     }
 
     test_forward();
+    test_reject_flood();
     test_store_late();
     test_store_restart();
     test_store_crash_loop();
