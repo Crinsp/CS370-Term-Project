@@ -109,7 +109,7 @@ now_s() { date +%s; }
 # CLOCK_MONOTONIC, same clock domain as records' mono_ns (src/common/record.h)
 # and shared with the store process on this same boot -- unlike now_s(), not
 # affected by systemd-timesyncd stepping the wall clock (this Pi has no RTC).
-now_mono_ns() { python3 -c "import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1e9))"; }
+now_mono_ns() { python3 -c "import time; print(time.clock_gettime_ns(time.CLOCK_MONOTONIC))"; }
 
 # fsync a regular file ($1, default) or a directory ($1 dir): bash has no
 # builtin fsync. Used by atomic_write below for both the renamed-into-place
@@ -189,23 +189,41 @@ pending_run_seconds=$pending_run_seconds
 # rather than exit, or the run stalls on this boot until a human notices
 # and reboots it by hand (#34 review: the old single-check version of
 # that wait just exited 0 with nothing left to trigger another boot).
+#
+# abort_cut: the normal call site already saved pending_cut_ts et al.
+# *before* calling cut_now (it has to: that state must be durable before
+# the real cut, in case the cut succeeds). If cut_now then fails without
+# actually rebooting -- sysrq disabled, the trigger write itself failing,
+# or the failsafe sleep returning -- that pending state must not survive
+# to the next real boot: left in place, that boot would measure its own
+# fresh segments against a cut_mono_ns captured on a *different* boot's
+# monotonic clock (CLOCK_MONOTONIC resets every boot), scoring a
+# meaningless number as a valid cycle (#34 review -- a cut that never
+# happened must never be scored as one, "bounded by MAX_BOOT_ATTEMPTS"
+# is not the same claim as "correct").
+abort_cut() {
+    echo "cs370-durability: $1" >&2
+    pending_cut_ts=""
+    pending_cut_mono_ns=""
+    pending_boot_id=""
+    pending_run_seconds=""
+    save_state
+    exit 1
+}
+
 cut_now() {
     # Preflight: distinguish "sysrq is disabled system-wide" from whatever
     # generic I/O error the trigger write below would otherwise produce (a
     # plain `echo b > path` failure under `set -e` prints only bash's own
     # "path: Permission denied"-style message, with no hint of *why*).
-    # Any pending state is already saved by the caller either way, so
-    # this is bounded-safe via MAX_BOOT_ATTEMPTS same as any other
-    # failure here -- just more diagnosable than a bare I/O error.
     local sysrq_value
     sysrq_value="$(cat "$SYSRQ_CONTROL" 2>/dev/null || echo "unreadable")"
     if [ "$sysrq_value" = "0" ]; then
-        echo "cs370-durability: $SYSRQ_CONTROL reads 0 (sysrq fully disabled) -- cannot cut power via $SYSRQ_TRIGGER this boot" >&2
-        exit 1
+        abort_cut "$SYSRQ_CONTROL reads 0 (sysrq fully disabled) -- cannot cut power via $SYSRQ_TRIGGER this boot"
     fi
 
     echo "cs370-durability: cutting now ($1)"
-    echo b > "$SYSRQ_TRIGGER" || { echo "cs370-durability: write to $SYSRQ_TRIGGER failed" >&2; exit 1; }
+    echo b > "$SYSRQ_TRIGGER" || abort_cut "write to $SYSRQ_TRIGGER failed"
     # Should not return -- sysrq-b reboots immediately. If it somehow
     # didn't, fail loudly rather than silently leaving pending state set
     # with nothing having actually happened. (Tests point SYSRQ_TRIGGER
@@ -213,8 +231,7 @@ cut_now() {
     # override CUT_FAILSAFE_SLEEP_S to 0 so this is instant there, not a
     # real failure.)
     sleep "$CUT_FAILSAFE_SLEEP_S"
-    echo "cs370-durability: sysrq-trigger returned without rebooting, something is wrong" >&2
-    exit 1
+    abort_cut "sysrq-trigger returned without rebooting, something is wrong"
 }
 
 # Stop condition 1: sentinel, checked before anything else.

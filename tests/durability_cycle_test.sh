@@ -34,7 +34,17 @@ DATA_DIR="$WORK/data"
 SYSRQ="$WORK/sysrq"
 SYSRQ_CONTROL="$WORK/sysrq-control"
 mkdir -p "$DATA_DIR"
-touch "$SYSRQ"
+# A real `echo b > /proc/sysrq-trigger` reboots immediately -- the script
+# never executes another line, successful or not. A plain file doesn't
+# model that: the write just succeeds and the script carries on to
+# cut_now's "should not return" fallback, which is wrong for a *working*
+# cut (and, since the #34 review's fix, now also clears pending state --
+# exactly the state the *next* simulated boot needs to still be there).
+# A FIFO with no reader does model it: the write's open() blocks
+# forever, so the script truly never reaches another line, same as a
+# real reboot -- run_boot below kills it with `timeout` and treats that
+# (rc 124) as "the cut happened", not a failure.
+mkfifo "$SYSRQ"
 printf '1' > "$SYSRQ_CONTROL"  # "enabled" -- the real host's own sysrq setting must not affect this test
 
 export PATH="$FAKE_BIN:$PATH"
@@ -50,6 +60,11 @@ export CS370_DURABILITY_BOOT_ID_WAIT_RETRIES=1
 export CS370_DURABILITY_BOOT_ID_WAIT_DELAY_S=0
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# `timeout`'s own exit code for "killed the command after it hung" -- the
+# expected outcome of a successful simulated cut (see the SYSRQ FIFO
+# comment above), not a failure.
+readonly CUT_RC=124
 
 # $1=label $2=expected_rc $3=actual_rc $4=output $5=substring-that-must-appear
 assert_boot() {
@@ -68,9 +83,15 @@ $output" ;;
 
 run_boot() {
     # Runs one simulated boot, capturing combined output and exit code
-    # without tripping this test script's own `set -e`.
+    # without tripping this test script's own `set -e`. A 3s timeout
+    # bounds every call: a boot that actually reaches the real trigger
+    # write blocks forever on the SYSRQ FIFO (see above) and is killed
+    # rather than hanging the suite; every other path finishes quickly
+    # (every sleep is overridden to 0 above, but durability_measure.py
+    # is a real python3 subprocess, so a too-tight timeout can fire
+    # before a boot that also measures reaches its own second cut).
     set +e
-    BOOT_OUTPUT="$("$CYCLE_SH" 2>&1)"
+    BOOT_OUTPUT="$(timeout 3 "$CYCLE_SH" 2>&1)"
     BOOT_RC=$?
     set -e
 }
@@ -107,8 +128,8 @@ rm -rf "$STATE_DIR"
 export CS370_DURABILITY_MAX_BOOT_ATTEMPTS=2
 export CS370_DURABILITY_CYCLES=100  # never reachable here: no boot_id ever appears
 rm -f "$DATA_DIR/boot_id"
-run_boot; assert_boot "boot_attempt 1/2: no boot_id, reboots anyway" 1 "$BOOT_RC" "$BOOT_OUTPUT" "rebooting anyway"
-run_boot; assert_boot "boot_attempt 2/2: no boot_id, reboots anyway" 1 "$BOOT_RC" "$BOOT_OUTPUT" "rebooting anyway"
+run_boot; assert_boot "boot_attempt 1/2: no boot_id, reboots anyway" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "rebooting anyway"
+run_boot; assert_boot "boot_attempt 2/2: no boot_id, reboots anyway" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "rebooting anyway"
 run_boot; assert_boot "boot_attempt cap trips" 1 "$BOOT_RC" "$BOOT_OUTPUT" "exceeds the 2 cap"
 [ -e "$STATE_DIR/DONE" ] || fail "boot_attempt cap: stop_for_good should have left a DONE sentinel"
 unset CS370_DURABILITY_MAX_BOOT_ATTEMPTS
@@ -122,7 +143,7 @@ rm -f "$DATA_DIR"/seg-*.cs370 "$DATA_DIR/boot_id"
 # Boot A: first-ever boot, no pending cut -- cuts right away as boot_id=101.
 write_boot_id 101
 run_boot
-assert_boot "boot A: first cut" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=101"
+assert_boot "boot A: first cut" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=101"
 
 # Boot B: boot_id=101's segment is in place and valid -- measures cycle 0
 # as a real (not unmeasurable) cycle, then immediately cuts again as
@@ -131,7 +152,7 @@ assert_boot "boot A: first cut" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_i
 write_segment 101 1
 write_boot_id 102
 run_boot
-assert_boot "boot B: measures cycle 0, cuts again" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cycle 0 result: "
+assert_boot "boot B: measures cycle 0, cuts again" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "cycle 0 result: "
 case "$BOOT_OUTPUT" in
     *"UNMEASURABLE"*) fail "boot B: cycle 0 had a real segment, must not be UNMEASURABLE:
 $BOOT_OUTPUT" ;;
@@ -145,7 +166,7 @@ $BOOT_OUTPUT" ;; esac
 # results.csv row. Then cuts again as boot_id=103.
 write_boot_id 103
 run_boot
-assert_boot "boot C: cycle 1 is unmeasurable" 1 "$BOOT_RC" "$BOOT_OUTPUT" "UNMEASURABLE"
+assert_boot "boot C: cycle 1 is unmeasurable" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "UNMEASURABLE"
 case "$BOOT_OUTPUT" in *"cutting now (boot_id=103"*) ;; *) fail "boot C: expected a third cut:
 $BOOT_OUTPUT" ;; esac
 # shellcheck disable=SC1090
@@ -193,7 +214,7 @@ export CS370_DURABILITY_MAX_BOOT_ATTEMPTS=20
 # against yet) -- establishes last_boot_id=300.
 write_boot_id 300
 run_boot
-assert_boot "boot F: first cut, boot_id=300 accepted" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=300"
+assert_boot "boot F: first cut, boot_id=300 accepted" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=300"
 
 # Boot G: boot_id=300's segment is in place (so the *measurement* half of
 # this boot succeeds), but $DATA_DIR/boot_id was never updated -- the
@@ -203,7 +224,7 @@ assert_boot "boot F: first cut, boot_id=300 accepted" 1 "$BOOT_RC" "$BOOT_OUTPUT
 # as a new measured cut.
 write_segment 300 1
 run_boot
-assert_boot "boot G: measures cycle 0, then reboots anyway despite the stale boot_id" 1 "$BOOT_RC" "$BOOT_OUTPUT" "stale vs. last_boot_id=300"
+assert_boot "boot G: measures cycle 0, then reboots anyway despite the stale boot_id" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "stale vs. last_boot_id=300"
 case "$BOOT_OUTPUT" in *"cutting now (giving up"*) ;; *) fail "boot G: must still reboot even though the stale boot_id isn't counted as a new cut:
 $BOOT_OUTPUT" ;; esac
 # shellcheck disable=SC1090
@@ -216,7 +237,7 @@ $BOOT_OUTPUT" ;; esac
 # must now be accepted and cut.
 write_boot_id 301
 run_boot
-assert_boot "boot H: fresh boot_id=301 is accepted after the stale skip" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=301"
+assert_boot "boot H: fresh boot_id=301 is accepted after the stale skip" "$CUT_RC" "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=301"
 
 # --- Test 5: sysrq disabled is a distinct, diagnosable failure ---
 rm -rf "$STATE_DIR"
@@ -227,6 +248,25 @@ run_boot
 assert_boot "boot I: sysrq disabled is caught before the trigger write" 1 "$BOOT_RC" "$BOOT_OUTPUT" "sysrq fully disabled"
 case "$BOOT_OUTPUT" in *"cutting now"*) fail "boot I: must not have attempted the cut once sysrq reads 0:
 $BOOT_OUTPUT" ;; esac
+
+# --- Test 6: an aborted cut must not look pending to the next boot ---
+# (#34 review: boot I's cut never happened, but it already saved
+# pending_cut_ts before cut_now ran. If that survives, the next real
+# boot would measure its own fresh segments against a cut_mono_ns from
+# boot I's monotonic clock -- a different boot, a meaningless number --
+# and credit it as a valid cycle. abort_cut() must clear it first.)
+# shellcheck disable=SC1090
+( . "$STATE_DIR/state"
+  [ -z "$pending_cut_ts" ] || fail "after boot I: pending_cut_ts must be cleared when the cut itself failed, got '$pending_cut_ts'" )
+echo "ok: boot I leaves no pending cut behind"
+
 printf '1' > "$SYSRQ_CONTROL"  # restore for anything that runs after
+run_boot
+case "$BOOT_OUTPUT" in *"measuring cycle"*) fail "boot J: must not measure a cycle from boot I's aborted cut:
+$BOOT_OUTPUT" ;; esac
+# shellcheck disable=SC1090
+( . "$STATE_DIR/state"
+  [ "$valid_cycles" -eq 0 ] || fail "boot J: valid_cycles must still be 0 -- boot I's aborted cut must not have been scored, got $valid_cycles" )
+echo "ok: boot J: no bogus cycle credited from the aborted cut"
 
 echo "all durability_cycle.sh tests passed"

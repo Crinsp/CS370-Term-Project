@@ -168,6 +168,13 @@ run's reported count was 0, but **that count is not verified against the
 one failure mode the bug could have hidden**; treat it as provisional
 until a fresh run with the fixed script reproduces 0 corrupt records.
 
+Note on what the count counts: it is a count of *findings*, not of
+corrupt segments -- a bad header with a nonzero trailing tail adds 2 (one
+for the unreadable header, one for the tail, since a bad header is never
+touched by the store's own recovery scan and so that tail can never be a
+benign in-progress-recovery race; see `durability_measure.py`'s
+`_scan()`). Intentional, not a double-count bug.
+
 Superseded/earlier evidence, kept rather than deleted, each not the
 authoritative number for the reason given:
 
