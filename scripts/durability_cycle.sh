@@ -205,7 +205,7 @@ cut_now() {
     fi
 
     echo "cs370-durability: cutting now ($1)"
-    echo b > "$SYSRQ_TRIGGER"
+    echo b > "$SYSRQ_TRIGGER" || { echo "cs370-durability: write to $SYSRQ_TRIGGER failed" >&2; exit 1; }
     # Should not return -- sysrq-b reboots immediately. If it somehow
     # didn't, fail loudly rather than silently leaving pending state set
     # with nothing having actually happened. (Tests point SYSRQ_TRIGGER
