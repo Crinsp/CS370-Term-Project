@@ -193,6 +193,21 @@ class ListSegmentsTests(unittest.TestCase):
             )
 
 
+class SegmentBootIdTests(unittest.TestCase):
+    """#34 review: scripts/durability_measure.py attributes a segment to a
+    boot_id by filename via this public helper (never by the header's own
+    boot_id field, see tests/test_durability_measure.py) -- the one case
+    that was never directly covered is a name that isn't a segment at
+    all, which must return None rather than raise or misparse."""
+
+    def test_matching_filename_returns_its_boot_id(self):
+        self.assertEqual(dl.segment_boot_id("seg-7-0.cs370"), 7)
+
+    def test_non_segment_filename_returns_none(self):
+        for name in ("boot_id", "notaseg.txt", "seg-7-0.cs370.bak", "seg-a-0.cs370"):
+            self.assertIsNone(dl.segment_boot_id(name), f"expected None for {name!r}")
+
+
 class ReadSegmentTests(unittest.TestCase):
     def write(self, d, name, data):
         path = os.path.join(d, name)

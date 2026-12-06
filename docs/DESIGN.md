@@ -144,7 +144,8 @@ DHT11 (2026-10-28): before the change `/boot/firmware/config.txt` had no `dht11`
 
 ### Results (2026-12-06)
 
-Durability (issue #34), authoritative run:
+Durability (issue #34), most representative run so far (see the
+corrupt-record count caveat below before calling this final):
 `docs/evidence/2026-12-06-durability-10cycle-randomized-run.csv`, via
 `scripts/durability_cycle.sh` (forces an unclean reboot through
 `/proc/sysrq-trigger` once per cycle, cut timing randomized 5-35 s per
@@ -176,7 +177,7 @@ benign in-progress-recovery race; see `durability_measure.py`'s
 `_scan()`). Intentional, not a double-count bug.
 
 Superseded/earlier evidence, kept rather than deleted, each not the
-authoritative number for the reason given:
+most-representative number above for the reason given:
 
 - `2026-12-06-durability-5cycle-run.csv` — 5 cycles, fixed 20 s interval
   (early validation run, same fixed-interval caveat as below). Loss window
@@ -193,7 +194,7 @@ authoritative number for the reason given:
   was measuring, which left the row as a block of NUL bytes.
 
 All of the above were also scored with the pre-fix `durability_measure.py`
-and carry the same corrupt-count caveat as the authoritative run.
+and carry the same corrupt-count caveat as the run above.
 
 ## 7. Ownership and AI-use plan
 

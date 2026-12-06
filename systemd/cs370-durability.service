@@ -10,7 +10,15 @@
 #   sudo systemctl daemon-reload
 [Unit]
 Description=cs370 durability test (#34): one boot-time measurement cycle
-After=multi-user.target
+# After=multi-user.target would be an ordering cycle in disguise: this
+# unit is also WantedBy=multi-user.target, so it would have to start
+# only after the very target that pulls it in is reached (#34 review --
+# `systemd-analyze verify` doesn't flag it and this exact topology
+# hasn't logged an "ordering cycle" warning on this Pi yet, but that's
+# not a guarantee across systemd versions or boot timing). The actual
+# dependency this script has is simpler and unambiguous: $DATA_DIR and
+# $STATE_DIR need their filesystem mounted.
+After=local-fs.target
 
 [Service]
 Type=oneshot

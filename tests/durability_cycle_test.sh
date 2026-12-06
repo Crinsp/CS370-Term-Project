@@ -269,4 +269,23 @@ $BOOT_OUTPUT" ;; esac
   [ "$valid_cycles" -eq 0 ] || fail "boot J: valid_cycles must still be 0 -- boot I's aborted cut must not have been scored, got $valid_cycles" )
 echo "ok: boot J: no bogus cycle credited from the aborted cut"
 
+# --- Test 7: the trigger write's own failure also aborts the cut cleanly ---
+# (#34 review: boot I only covers the sysrq-disabled preflight. The
+# trigger write itself can fail too -- EPERM, ENOENT -- via a completely
+# different code path (the `|| abort_cut ...` on the write itself,
+# scripts/durability_cycle.sh), which needs its own direct coverage.)
+rm -rf "$STATE_DIR"
+rm -f "$DATA_DIR"/seg-*.cs370
+write_boot_id 500
+export CS370_DURABILITY_SYSRQ_TRIGGER="$WORK/no-such-dir/trigger"  # write fails: ENOENT
+run_boot
+assert_boot "boot K: the trigger write itself failing is caught and logged" 1 "$BOOT_RC" "$BOOT_OUTPUT" "write to $WORK/no-such-dir/trigger failed"
+case "$BOOT_OUTPUT" in *"cutting now"*) ;; *) fail "boot K: expected the cut to have been attempted before the write failed:
+$BOOT_OUTPUT" ;; esac
+# shellcheck disable=SC1090
+( . "$STATE_DIR/state"
+  [ -z "$pending_cut_ts" ] || fail "after boot K: pending_cut_ts must be cleared when the trigger write itself fails, got '$pending_cut_ts'" )
+echo "ok: boot K leaves no pending cut behind either"
+export CS370_DURABILITY_SYSRQ_TRIGGER="$SYSRQ"  # restore the FIFO for anything after
+
 echo "all durability_cycle.sh tests passed"
