@@ -33,8 +33,8 @@ void light_i2c_close(int fd);
  * with errno set: EAGAIN if AVALID is clear (the first conversion after
  * ENABLE, or after any reinit, takes about 100 ms; without this check a
  * read taken too soon would return C0=C1=0, a valid-looking 0 lux rather
- * than "no data yet"), otherwise from the ioctl/open calls underneath,
- * same as a real I2C NACK or bus error would report. */
+ * than "no data yet"), otherwise from the ioctl calls underneath, same
+ * as a real I2C NACK or bus error would report. */
 int light_i2c_read_channels(int fd, uint16_t *c0, uint16_t *c1);
 
 /* Converts one C0/C1 reading into lux, for light_i2c_init()'s fixed
@@ -44,5 +44,21 @@ int light_i2c_read_channels(int fd, uint16_t *c0, uint16_t *c1);
  * *saturated is set to 1 if either channel hit the 100 ms ADC's max
  * count (36863), 0 otherwise -- the caller flags that reading SUSPECT. */
 float light_lux(uint16_t c0, uint16_t c1, int *saturated);
+
+/* What a caller should do with one light_i2c_read_channels() call's
+ * result -- pure classification of (rc, errno), no I/O, so the
+ * EAGAIN-versus-genuine-error distinction is unit-testable without any
+ * I2C hardware (tests/c/test_light_i2c.c). A past bug treated EAGAIN
+ * (LIGHT_NOT_READY here) the same as a real error: reiniting on it
+ * restarted the same conversion right before the next immediate read,
+ * which hit EAGAIN again, forever. */
+enum light_outcome {
+    LIGHT_OK,        /* read_rc == 0: *lux and *saturated are filled */
+    LIGHT_NOT_READY, /* AVALID was clear; not an error, don't reinit */
+    LIGHT_ERROR,     /* a genuine I2C failure; the caller should reinit */
+};
+
+enum light_outcome light_decide(int read_rc, int read_errno, uint16_t c0, uint16_t c1, float *lux,
+                                 int *saturated);
 
 #endif

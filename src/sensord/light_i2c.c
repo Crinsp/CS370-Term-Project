@@ -153,3 +153,15 @@ float light_lux(uint16_t c0, uint16_t c1, int *saturated)
         raw = 0.0f;
     return raw / LIGHT_CPL;
 }
+
+enum light_outcome light_decide(int read_rc, int read_errno, uint16_t c0, uint16_t c1, float *lux,
+                                 int *saturated)
+{
+    if (read_rc == 0) {
+        *lux = light_lux(c0, c1, saturated);
+        return LIGHT_OK;
+    }
+    *lux = 0.0f;
+    *saturated = 0;
+    return (read_errno == EAGAIN) ? LIGHT_NOT_READY : LIGHT_ERROR;
+}

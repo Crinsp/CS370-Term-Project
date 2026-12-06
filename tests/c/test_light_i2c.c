@@ -9,6 +9,7 @@
  * hardware required.
  */
 #include <dirent.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -24,6 +25,9 @@ static int failures;
         }                                                                    \
     } while (0)
 
+/* Independent of light_i2c.c's own LIGHT_CPL on purpose, as a
+ * cross-check against the formula; if light_i2c.c's ATIME_ms/gain ever
+ * change, update this to match or the two will silently drift apart. */
 #define CPL (100.0 * 25.0 / 408.0) /* ATIME_ms=100, G=25: light_i2c.c's fixed startup config */
 
 static int approx(float got, double want)
@@ -152,6 +156,60 @@ static void test_init_closes_fd_on_failure(void)
     CHECK(count_open_fds() == before);
 }
 
+/* light_decide() on a successful read: fills lux and reports the
+ * saturation flag, same as light_lux() alone would -- this is the
+ * seam light_real_sample() calls, so exercising it here is exercising
+ * exactly what the daemon does with a successful read. */
+static void test_decide_ok(void)
+{
+    float lux = -1.0f;
+    int saturated = -1;
+    enum light_outcome o = light_decide(0, 0, 20, 5, &lux, &saturated);
+
+    CHECK(o == LIGHT_OK);
+    CHECK(!saturated);
+    CHECK(approx(lux, ((20.0 - 5.0) * (1.0 - 5.0 / 20.0)) / CPL));
+}
+
+static void test_decide_ok_saturated(void)
+{
+    float lux = -1.0f;
+    int saturated = -1;
+    enum light_outcome o = light_decide(0, 0, 36863, 100, &lux, &saturated);
+
+    CHECK(o == LIGHT_OK);
+    CHECK(saturated);
+}
+
+/* The bug this whole seam exists to prevent: a failed read with errno
+ * EAGAIN (AVALID not set yet) must come back LIGHT_NOT_READY, not
+ * LIGHT_ERROR -- light_real_sample() keeps the fd open and does not
+ * log it as an I2C error only because of this distinction. */
+static void test_decide_not_ready(void)
+{
+    float lux = -1.0f;
+    int saturated = -1;
+    enum light_outcome o = light_decide(-1, EAGAIN, 0, 0, &lux, &saturated);
+
+    CHECK(o == LIGHT_NOT_READY);
+    CHECK(lux == 0.0f);
+    CHECK(!saturated);
+}
+
+/* Any other errno on a failed read is a genuine error -- light_decide()
+ * must not confuse it with LIGHT_NOT_READY, or a real bus fault would
+ * never force the reinit it needs. */
+static void test_decide_error(void)
+{
+    float lux = -1.0f;
+    int saturated = -1;
+    enum light_outcome o = light_decide(-1, EIO, 0, 0, &lux, &saturated);
+
+    CHECK(o == LIGHT_ERROR);
+    CHECK(lux == 0.0f);
+    CHECK(!saturated);
+}
+
 int main(void)
 {
     test_lux_normal();
@@ -162,6 +220,10 @@ int main(void)
     test_lux_saturated_c1();
     test_lux_just_under_saturation();
     test_init_closes_fd_on_failure();
+    test_decide_ok();
+    test_decide_ok_saturated();
+    test_decide_not_ready();
+    test_decide_error();
 
     if (failures == 0)
         puts("test_light_i2c: ok");

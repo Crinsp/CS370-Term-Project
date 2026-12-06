@@ -61,6 +61,14 @@
 #define HEARTBEAT_NS (30ull * NS_PER_S) /* CLAUDE.md: heartbeat within 60 s */
 #define DROP_LOG_NS  (10ull * NS_PER_S) /* at most one drop line per 10 s */
 #define DHT_PERIOD_NS (2ull * NS_PER_S) /* 0.5 Hz, docs/DESIGN.md */
+#define LIGHT_PERIOD_NS (NS_PER_S / 2)  /* 2 Hz, docs/DESIGN.md */
+
+/* The TSL2591's first conversion after ENABLE takes about 100 ms
+ * (light_i2c.c); delaying the very first real sample by this much avoids
+ * a startup sample landing inside that window and coming back MISSING
+ * for no real reason. Margin over the datasheet figure, not tied to it. */
+#define LIGHT_INIT_SETTLE_NS (120ull * NS_PER_MS)
+
 #define FAKE_PI      3.14159265358979323846
 
 /* Fake generator bounds (docs/DESIGN.md's SUSPECT ranges give plenty of
@@ -110,7 +118,7 @@ struct source_cfg {
 
 static const struct source_cfg SOURCES[] = {
     {"dht", CS370_SOURCE_DHT, DHT_PERIOD_NS},     /* 0.5 Hz */
-    {"light", CS370_SOURCE_LIGHT, NS_PER_S / 2},  /* 2 Hz */
+    {"light", CS370_SOURCE_LIGHT, LIGHT_PERIOD_NS}, /* 2 Hz */
 };
 
 /* All sensord state. hub_fd is -1 when unset, so cleanup can close whatever
@@ -137,6 +145,7 @@ struct sensord {
     int16_t last_temp_c;        /* real DHT: previous sample, for the rate-of-change check */
     uint16_t last_rh;
     int light_fd;               /* real light: open TSL2591 fd (light_i2c_init()), or -1 */
+    uint32_t light_not_ready_streak; /* real light: consecutive LIGHT_NOT_READY results */
     char hub_path[PATH_MAX];
 };
 
@@ -436,30 +445,34 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
     cs370_record_seal(r);
 }
 
+/* If this many consecutive samples come back LIGHT_NOT_READY, force a
+ * reinit anyway: self-healing for a wedged chip or a lost ENABLE write,
+ * where AVALID would otherwise never set and light_decide() alone would
+ * report "not ready" forever (visibly, as MISSING, but never
+ * recovering). A real "not ready" clears on the very next sample
+ * (light_i2c.c's ~100 ms vs. this source's period), so this many in a
+ * row already means something is actually wrong, not just slow. */
+#define LIGHT_NOT_READY_MAX 5u
+
 /* Fills r with one real TSL2591 reading. If s->light_fd is down (never
- * opened successfully, or closed after a previous read failure), reinit
- * is attempted first, right here before the read -- DESIGN.md's
- * failure-mode table's "reinit device". A genuine I2C failure, from
- * either step, becomes a MISSING record logged as `light err errno=<n>`
- * (that table's fixed line) with which step failed appended; the fd is
- * closed and cleared so the next sample retries init.
- *
- * light_i2c_read_channels() failing with EAGAIN specifically (AVALID not
- * set yet) is not that: it means the conversion that ENABLE just
- * (re)started -- whether from the reinit just above, or from
- * sensord_init() at startup -- has not finished its ~100 ms yet. Closing
- * and reiniting on THIS failure would restart that same conversion again
- * right before the next sample's immediate read, which would hit the
- * same EAGAIN again, forever: once any genuine error forced one reinit,
- * light would stay MISSING until the whole process restarted. Instead,
- * the fd is left open and nothing is logged as an error; the next
- * sample, a full period later, reads the same fd with the conversion
- * long since finished. A saturated channel is flagged SUSPECT -- the
- * only SUSPECT rule issue #31 asks for (scope decision: docs/DESIGN.md
- * section 4). */
+ * opened successfully, or closed after a previous failure), reinit is
+ * attempted first, right here before the read -- DESIGN.md's
+ * failure-mode table's "reinit device". light_decide() (light_i2c.c)
+ * turns the read into one of: a good reading (lux filled, SUSPECT if
+ * saturated -- the only SUSPECT rule issue #31 asks for, docs/DESIGN.md
+ * section 4); LIGHT_NOT_READY, logged as "light not ready yet" and not
+ * treated as an error (fd kept open: reiniting here would only restart
+ * the same conversion right before the next sample's read, repeating
+ * this forever -- a past bug); or LIGHT_ERROR, logged as
+ * `light err errno=<n>` (that table's fixed line) with which step
+ * failed, fd closed so the next sample retries init. Either failure is
+ * a MISSING record. LIGHT_NOT_READY_MAX consecutive LIGHT_NOT_READY
+ * results force a reinit anyway, in case AVALID genuinely never sets. */
 static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
 {
-    uint16_t c0, c1;
+    uint16_t c0 = 0, c1 = 0;
+    int rc, read_errno = 0;
+    float lux;
     int saturated;
 
     memset(r, 0, sizeof(*r));
@@ -479,24 +492,38 @@ static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_
             return;
         }
     }
-    if (light_i2c_read_channels(s->light_fd, &c0, &c1) != 0) {
-        int e = errno;
 
+    rc = light_i2c_read_channels(s->light_fd, &c0, &c1);
+    if (rc != 0)
+        read_errno = errno;
+    switch (light_decide(rc, read_errno, c0, c1, &lux, &saturated)) {
+    case LIGHT_OK:
+        s->light_not_ready_streak = 0;
+        r->lux = lux;
+        if (saturated)
+            r->flags |= CS370_FLAG_SUSPECT;
+        break;
+    case LIGHT_NOT_READY:
         r->flags = CS370_FLAG_MISSING;
-        if (e == EAGAIN) {
+        s->light_not_ready_streak++;
+        if (s->light_not_ready_streak < LIGHT_NOT_READY_MAX) {
             fprintf(stderr, "light not ready yet, retrying\n");
         } else {
-            fprintf(stderr, "light err errno=%d (%s) step=read\n", e, strerror(e));
+            fprintf(stderr, "light not ready after n=%" PRIu32 ", reiniting anyway\n",
+                    s->light_not_ready_streak);
             light_i2c_close(s->light_fd);
-            s->light_fd = -1; /* next sample retries light_i2c_init() */
+            s->light_fd = -1;
+            s->light_not_ready_streak = 0;
         }
-        cs370_record_seal(r);
-        return;
+        break;
+    case LIGHT_ERROR:
+        r->flags = CS370_FLAG_MISSING;
+        s->light_not_ready_streak = 0;
+        fprintf(stderr, "light err errno=%d (%s) step=read\n", read_errno, strerror(read_errno));
+        light_i2c_close(s->light_fd);
+        s->light_fd = -1; /* next sample retries light_i2c_init() */
+        break;
     }
-
-    r->lux = light_lux(c0, c1, &saturated);
-    if (saturated)
-        r->flags |= CS370_FLAG_SUSPECT;
     cs370_record_seal(r);
 }
 
@@ -706,6 +733,8 @@ static int sensord_run(struct sensord *s)
     fprintf(stderr, "sensord %s start hub=%s fake=%d\n", s->src->name, s->hub_path, s->fake);
     now = now_ns();
     s->next_sample_ns = now;
+    if (!s->fake && s->src->id == CS370_SOURCE_LIGHT)
+        s->next_sample_ns += LIGHT_INIT_SETTLE_NS; /* let the first real conversion finish */
     heartbeat(s, now);
     try_connect(s, now);
 
@@ -773,6 +802,7 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
     s->dht_miss_forget = dht_miss_forget_streak();
     s->have_last_dht = 0;
     s->light_fd = -1;
+    s->light_not_ready_streak = 0;
     cs370_backoff_reset(&s->backoff);
 
     if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
