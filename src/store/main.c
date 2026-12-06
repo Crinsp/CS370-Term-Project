@@ -2,8 +2,11 @@
  * store: accepts the hub's connection on $CS370_RUN_DIR/store.sock, validates
  * every record and appends the valid ones to the current segment in
  * $CS370_DATA_DIR (docs/DESIGN.md section 4). On start it also repairs the
- * previous boot's segment if a power cut tore it (seglog_recover()).
- * Rotation and retention arrive in later changes.
+ * previous boot's segment if a power cut tore it (seglog_recover()),
+ * rotates to a new segment once the current one reaches
+ * CS370_SEGLOG_MAX_BYTES (seglog_rotate()), and deletes segments older
+ * than CS370_RETENTION_DAYS at startup and after each rotation
+ * (seglog_retain()).
  *
  * Data flow:
  *   hub --store.sock--> validate --> seglog (write, fdatasync batch) --> segment
@@ -67,6 +70,8 @@ struct store {
     uint64_t next_heartbeat_ns;
     uint64_t rejected;          /* invalid records since start */
     uint64_t unstored;          /* valid records the log refused (disk full/error) */
+    off_t max_segment_bytes;    /* rotate once the segment reaches this; CS370_SEGLOG_MAX_BYTES */
+    uint64_t retention_s;       /* delete segments older than this; CS370_RETENTION_DAYS */
     char sock_path[PATH_MAX];
     char data_dir[PATH_MAX];
     char seg_name[64];
@@ -184,6 +189,64 @@ static int data_dir(char *buf, size_t len)
     return make_dirs(buf);
 }
 
+/* Parses env as a decimal in [1, max] into *out. Unset, empty, zero,
+ * malformed or over max: logs a warning and leaves *out at the default,
+ * same as a bad CS370_DATA_DIR override just failing later -- here max
+ * guards the arithmetic (an off_t cast, a days-to-seconds multiply) this
+ * value feeds, instead of a path. */
+static void env_override_u64(const char *env_name, uint64_t max, uint64_t *out)
+{
+    const char *env = getenv(env_name);
+    unsigned long long v;
+    char *end;
+
+    if (!env || !*env)
+        return;
+    errno = 0;
+    v = strtoull(env, &end, 10);
+    if (errno != 0 || *end != '\0' || v == 0 || v > max) {
+        fprintf(stderr, "store: %s=%s is not a number from 1 to %" PRIu64 ", using the default\n",
+                env_name, env, max);
+        return;
+    }
+    *out = v;
+}
+
+/* Rotate once the segment reaches this many bytes; CS370_SEGLOG_MAX_BYTES
+ * overrides the DESIGN.md default (8 MiB) so tests don't write that much.
+ * Capped at INT64_MAX: off_t is signed, and a larger value would wrap
+ * negative, making seglog_should_rotate() true for every size. */
+static off_t segment_max_bytes(void)
+{
+    uint64_t v = SEGLOG_MAX_BYTES_DEFAULT;
+
+    env_override_u64("CS370_SEGLOG_MAX_BYTES", (uint64_t)INT64_MAX, &v);
+    return (off_t)v;
+}
+
+#define SECONDS_PER_DAY (24ull * 3600ull)
+
+/* Delete segments older than this many days; CS370_RETENTION_DAYS
+ * overrides the DESIGN.md default (14) so tests don't wait that long.
+ * Capped so days * SECONDS_PER_DAY cannot wrap uint64_t: a wrapped value
+ * could come out tiny, turning "keep 14 days" into "delete everything
+ * immediately". */
+static uint64_t retention_seconds(void)
+{
+    uint64_t days = RETENTION_DAYS_DEFAULT;
+
+    env_override_u64("CS370_RETENTION_DAYS", UINT64_MAX / SECONDS_PER_DAY, &days);
+    return days * SECONDS_PER_DAY;
+}
+
+/* Deletes segments older than s->retention_s, never the one currently
+ * being written to. Best effort: logs its own failures and never blocks
+ * startup or a rotation over them. */
+static void store_retain(struct store *s)
+{
+    seglog_retain(s->data_dir, wall_s(), s->retention_s, s->seg_name[0] ? s->seg_name : NULL);
+}
+
 /* ------------------------------------------------------------------------
  * 3. Signals and status
  * ---------------------------------------------------------------------- */
@@ -249,10 +312,29 @@ static const char *reject_reason(const struct cs370_record *r)
     return "invalid";
 }
 
+/* Rotates to a new segment once the current one reaches
+ * s->max_segment_bytes, then sweeps for segments past retention (a new
+ * segment existing is as good a checkpoint as a fresh boot to do that).
+ * wall_s() is only read when actually rotating, not on every append.
+ * Best effort: a rotation failure (e.g. ENOSPC creating the new segment)
+ * stops the log the same way any other seglog failure does; seglog_rotate()
+ * logs it. */
+static void store_maybe_rotate(struct store *s)
+{
+    if (!seglog_should_rotate(&s->log, s->max_segment_bytes))
+        return;
+    if (seglog_rotate(&s->log, s->data_dir, wall_s(), s->seg_name, sizeof(s->seg_name)) != 0) {
+        s->seg_name[0] = '\0';
+        return;
+    }
+    store_retain(s);
+}
+
 /* Reads up to max messages from the hub, stopping early when the socket is
  * empty or the hub is gone:
  *   valid record  -> appended; if the log has stopped it is counted unstored
- *                    (seglog logged the ENOSPC/error once)
+ *                    (seglog logged the ENOSPC/error once), otherwise rotated
+ *                    if that pushed the segment past its size limit
  *   invalid       -> counted and logged with its reason, never written
  *   wrong size    -> counted and logged as reason=size (EMSGSIZE)
  *   recv == 0     -> the hub closed; its fd is closed
@@ -272,6 +354,8 @@ static void handle_hub(struct store *s, int max, uint64_t now)
                         (unsigned)r.source, reject_reason(&r));
             } else if (seglog_append(&s->log, &r, now) != 0) {
                 s->unstored++;
+            } else {
+                store_maybe_rotate(s);
             }
             continue;
         }
@@ -394,6 +478,8 @@ static int store_init(struct store *s)
     s->lfd = -1;
     s->hub_fd = -1;
     seglog_init(&s->log);
+    s->max_segment_bytes = segment_max_bytes();
+    s->retention_s = retention_seconds();
     if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
         cs370_sock_path(s->sock_path, sizeof(s->sock_path), dir, CS370_STORE_SOCK) != 0 ||
         data_dir(s->data_dir, sizeof(s->data_dir)) != 0)
@@ -401,10 +487,10 @@ static int store_init(struct store *s)
     return 0;
 }
 
-/* Takes a fresh boot_id, repairs the previous boot's segment if needed, and
- * opens the new one. Disk full is not fatal: the log is left in state FULL
- * and the store runs without appending. Returns -1 only for other failures.
- */
+/* Takes a fresh boot_id, repairs the previous boot's segment if needed,
+ * opens the new one, and sweeps for segments past retention. Disk full is
+ * not fatal: the log is left in state FULL and the store runs without
+ * appending. Returns -1 only for other failures. */
 static int store_open_log(struct store *s)
 {
     if (seglog_next_boot_id(s->data_dir, &s->boot_id) != 0) {
@@ -425,6 +511,7 @@ static int store_open_log(struct store *s)
         s->seg_name[0] = '\0';
         return s->log.state == SEGLOG_FULL ? 0 : -1;
     }
+    store_retain(s);
     return 0;
 }
 

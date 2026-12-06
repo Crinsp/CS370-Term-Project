@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include "ipc.h"
 #include "record.h"
@@ -691,6 +692,222 @@ static void test_recover_boot_id_gap(void)
     finish_case(before);
 }
 
+/* Combines the two: a boot that rotated (so it has more than one segment)
+ * is the one a later boot_id gap steps back to. Recovery must repair the
+ * *last* of that boot's segments (highest_index(), not index 0), proving
+ * the gap search and the rotation-aware index search compose correctly. */
+static void test_recover_boot_id_gap_after_rotation(void)
+{
+    int before = failures;
+    off_t torn;
+    char p[PATH_MAX];
+    pid_t pid;
+    int fd;
+    FILE *f;
+
+    use_case_dir("recover-gap-rotate");
+    snprintf(p, sizeof(p), "%jd", (intmax_t)(HDR + 3 * REC));
+    setenv("CS370_SEGLOG_MAX_BYTES", p, 1);
+
+    pid = start_store(); /* boot 1: rotates once, mid-boot */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 5); /* 0,1,2 -> seg-1-0 (hits the limit, rotates); 3,4 -> seg-1-1 */
+        CHECK(wait_counts(pid, 5, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+    expect_segment("seg-1-0.cs370", 1, 0, 3);
+    expect_segment("seg-1-1.cs370", 1, 3, 5);
+
+    snprintf(p, sizeof(p), "%s/seg-1-1.cs370", data_dir);
+    torn = HDR + 1 * REC + 10; /* seg-1-1's own tail torn, not seg-1-0's */
+    CHECK(truncate(p, torn) == 0);
+
+    snprintf(p, sizeof(p), "%s/boot_id", data_dir);
+    f = fopen(p, "w"); /* boot 2: counter bumped, segment never created */
+    CHECK(f != NULL);
+    if (f) {
+        CHECK(fputs("2\n", f) >= 0);
+        fclose(f);
+    }
+
+    pid = start_store(); /* boot 3: steps back to boot 1, repairs its last segment */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 50, 52);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("store recover truncated"));
+    expect_segment("seg-1-0.cs370", 1, 0, 3);  /* untouched: it was never the tail */
+    expect_segment("seg-1-1.cs370", 1, 3, 4);  /* repaired: its own torn tail cut */
+    expect_segment("seg-3-0.cs370", 3, 50, 52);
+
+    unsetenv("CS370_SEGLOG_MAX_BYTES");
+    finish_case(before);
+}
+
+/* CS370_SEGLOG_MAX_BYTES lets a test force rotation without writing 8 MiB:
+ * once the segment reaches it, the next good record goes into a new,
+ * higher-index segment under the same boot, mid-boot, with no restart. */
+static void test_rotation_via_store(void)
+{
+    int before = failures;
+    char buf[32];
+    pid_t pid;
+    int fd;
+
+    use_case_dir("rotate");
+    snprintf(buf, sizeof(buf), "%jd", (intmax_t)(HDR + 2 * REC));
+    setenv("CS370_SEGLOG_MAX_BYTES", buf, 1);
+
+    pid = start_store();
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 5);
+        CHECK(wait_counts(pid, 5, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    /* The limit is per-segment, so it keeps firing: 2 records each until
+     * the last one, which has only as many as are left to send. */
+    expect_segment("seg-1-0.cs370", 1, 0, 2);
+    expect_segment("seg-1-1.cs370", 1, 2, 4);
+    expect_segment("seg-1-2.cs370", 1, 4, 5);
+
+    unsetenv("CS370_SEGLOG_MAX_BYTES");
+    finish_case(before);
+}
+
+/* CS370_RETENTION_DAYS lets a test force deletion without waiting 14 real
+ * days: backdating a closed segment's mtime past a small override deletes
+ * it on the next start, through the real startup path, and never touches
+ * the segment the new boot is actively writing to. */
+static void test_retention_via_store(void)
+{
+    int before = failures;
+    char p[PATH_MAX];
+    struct utimbuf tb;
+    pid_t pid;
+    int fd;
+
+    use_case_dir("retain");
+    setenv("CS370_RETENTION_DAYS", "1", 1);
+
+    pid = start_store(); /* boot 1 */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 3);
+        CHECK(wait_counts(pid, 3, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+    expect_segment("seg-1-0.cs370", 1, 0, 3);
+
+    snprintf(p, sizeof(p), "%s/seg-1-0.cs370", data_dir);
+    tb.actime = tb.modtime = time(NULL) - 2 * 24 * 3600; /* 2 days: past the 1-day limit */
+    CHECK(utime(p, &tb) == 0);
+
+    pid = start_store(); /* boot 2: deletes boot 1's now-old segment on the way up */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 50, 52);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("store retention deleted seg-1-0.cs370"));
+    CHECK(seg_size("seg-1-0.cs370") == -1);
+    expect_segment("seg-2-0.cs370", 2, 50, 52); /* the active segment is never swept */
+    unsetenv("CS370_RETENTION_DAYS");
+    finish_case(before);
+}
+
+/* CS370_SEGLOG_MAX_BYTES above off_t's range would otherwise wrap negative,
+ * making seglog_should_rotate() true for every size: the override is
+ * rejected and logged instead, falling back to the 8 MiB default. */
+static void test_rotation_bytes_override_rejects_huge(void)
+{
+    int before = failures;
+    pid_t pid;
+    int fd;
+
+    use_case_dir("rotate-huge");
+    setenv("CS370_SEGLOG_MAX_BYTES", "9223372036854775808" /* INT64_MAX + 1 */, 1);
+
+    pid = start_store();
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 3);
+        CHECK(wait_counts(pid, 3, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("CS370_SEGLOG_MAX_BYTES=9223372036854775808 is not a number"));
+    expect_segment("seg-1-0.cs370", 1, 0, 3); /* no rotation: fell back to the default */
+
+    unsetenv("CS370_SEGLOG_MAX_BYTES");
+    finish_case(before);
+}
+
+/* CS370_RETENTION_DAYS large enough that days * 86400 would wrap uint64_t
+ * could come out tiny, deleting everything: the override is rejected and
+ * logged instead, falling back to the 14-day default. */
+static void test_retention_days_override_rejects_huge(void)
+{
+    int before = failures;
+    char p[PATH_MAX];
+    struct utimbuf tb;
+    pid_t pid;
+    int fd;
+
+    use_case_dir("retain-huge");
+    setenv("CS370_RETENTION_DAYS", "99999999999999999" /* > UINT64_MAX / 86400 */, 1);
+
+    pid = start_store(); /* boot 1 */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 2);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    snprintf(p, sizeof(p), "%s/seg-1-0.cs370", data_dir);
+    tb.actime = tb.modtime = time(NULL) - 2 * 24 * 3600; /* 2 days: well within 14 */
+    CHECK(utime(p, &tb) == 0);
+
+    pid = start_store(); /* boot 2: would delete everything if the override had wrapped tiny */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 50, 51);
+        CHECK(wait_counts(pid, 1, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("CS370_RETENTION_DAYS=99999999999999999 is not a number"));
+    CHECK(!log_has("store retention deleted")); /* fell back to 14 days, not near-zero */
+    expect_segment("seg-1-0.cs370", 1, 0, 2); /* survived: the bad override never took effect */
+
+    unsetenv("CS370_RETENTION_DAYS");
+    finish_case(before);
+}
+
 int main(void)
 {
     if (!mkdtemp(base)) {
@@ -708,6 +925,11 @@ int main(void)
     test_recover_on_restart();
     test_recover_first_boot_skipped();
     test_recover_boot_id_gap();
+    test_recover_boot_id_gap_after_rotation();
+    test_rotation_via_store();
+    test_retention_via_store();
+    test_rotation_bytes_override_rejects_huge();
+    test_retention_days_override_rejects_huge();
 
     if (rmdir(base) != 0)
         perror("rmdir test dir");

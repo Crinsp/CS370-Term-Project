@@ -1,5 +1,6 @@
 #include "seglog.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -212,16 +213,19 @@ fail:
     return -1;
 }
 
-int seglog_open(struct seglog *l, const char *dir, uint64_t boot_id, uint64_t wall_s,
-                char *name, size_t name_len)
+/* Shared by seglog_open() and seglog_rotate(): creates
+ * <dir>/seg-<boot_id>-<index>.cs370 (it must not exist yet), writes and
+ * syncs the header, fsyncs dir, and attaches it. Does not touch
+ * l->appended or any other counter: the caller decides what carries over. */
+static int open_segment(struct seglog *l, const char *dir, uint64_t boot_id, uint32_t index,
+                        uint64_t wall_s, char *name, size_t name_len)
 {
     char seg[64], path[PATH_MAX];
     struct seglog_header h;
     size_t done;
     int fd = -1, e;
 
-    seglog_init(l);
-    snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-0.cs370", boot_id);
+    snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-%" PRIu32 ".cs370", boot_id, index);
     if (join(path, sizeof(path), dir, seg) != 0)
         return -1;
     if (name && name_len)
@@ -231,8 +235,12 @@ int seglog_open(struct seglog *l, const char *dir, uint64_t boot_id, uint64_t wa
     if (fd < 0) {
         e = errno;
         fprintf(stderr, "store: create %s: %s\n", path, strerror(e));
-        if (e == ENOSPC)
-            stop(l, e, "create segment", 0);
+        /* Marks l stopped for any reason, not just ENOSPC: on rotation
+         * (unlike seglog_open(), whose caller treats any failure as fatal
+         * to startup regardless) a non-ENOSPC error would otherwise leave
+         * l->state == SEGLOG_OK with no fd, so seglog_append() keeps
+         * failing (correctly) but the heartbeat keeps reporting "ok". */
+        stop(l, e, "create segment", 0);
         errno = e;
         return -1;
     }
@@ -254,6 +262,8 @@ int seglog_open(struct seglog *l, const char *dir, uint64_t boot_id, uint64_t wa
     }
     if (fsync_dir(dir) != 0 || seglog_attach(l, fd) != 0)
         goto fail;
+    l->boot_id = boot_id;
+    l->index = index;
     return 0;
 
 fail:
@@ -262,10 +272,79 @@ fail:
     close_quiet(fd, path);
     if (unlink(path) != 0)
         fprintf(stderr, "store: unlink %s: %s\n", path, strerror(errno));
-    if (e == ENOSPC)
-        stop(l, e, "segment header", 0);
+    stop(l, e, "segment header", 0); /* any reason, not just ENOSPC; see above */
     errno = e;
     return -1;
+}
+
+int seglog_open(struct seglog *l, const char *dir, uint64_t boot_id, uint64_t wall_s,
+                char *name, size_t name_len)
+{
+    seglog_init(l);
+    return open_segment(l, dir, boot_id, 0, wall_s, name, name_len);
+}
+
+int seglog_should_rotate(const struct seglog *l, off_t max_bytes)
+{
+    return l->state == SEGLOG_OK && l->fd >= 0 && l->size >= max_bytes;
+}
+
+int seglog_rotate(struct seglog *l, const char *dir, uint64_t wall_s, char *name, size_t name_len)
+{
+    uint64_t boot_id = l->boot_id;
+    uint32_t next_index = l->index + 1;
+
+    /* Captured before the close: seglog_close() leaves boot_id, index and
+     * appended alone (it only syncs and closes fd), but reading them from l
+     * again afterward would rely on that staying true. */
+    if (seglog_close(l) != 0)
+        return -1;
+    return open_segment(l, dir, boot_id, next_index, wall_s, name, name_len);
+}
+
+/* Finds the highest index of seg-<boot_id>-<n>.cs370 actually present in
+ * dir: once rotation exists, only the *last* segment of a boot can have a
+ * torn tail (earlier ones were cleanly closed, fully synced, before the
+ * boot rotated away from them), so recovery must not assume index 0.
+ * Returns 1 and sets *out if boot_id has at least one segment, 0 (not an
+ * error) if it has none, -1 if dir could not be opened or scanned (logged;
+ * a scan that fails partway through may have missed the true highest
+ * index, so this is -1 even if it found one before the failure). */
+static int highest_index(const char *dir, uint64_t boot_id, uint32_t *out)
+{
+    DIR *d = opendir(dir);
+    struct dirent *ent;
+    int rc = 0; /* 0 = none found yet, 1 = found, -1 = scan failed */
+
+    if (!d) {
+        fprintf(stderr, "store: recover opendir %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    for (;;) {
+        uint64_t id;
+        uint32_t idx;
+        int consumed = 0;
+
+        errno = 0; /* readdir() returns NULL for both end-of-directory and error */
+        ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) {
+                fprintf(stderr, "store: recover readdir %s: %s\n", dir, strerror(errno));
+                rc = -1;
+            }
+            break;
+        }
+        if (sscanf(ent->d_name, "seg-%" SCNu64 "-%" SCNu32 ".cs370%n", &id, &idx, &consumed) != 2)
+            continue;
+        if (consumed != (int)strlen(ent->d_name) || id != boot_id)
+            continue;
+        if (rc != 1 || idx > *out)
+            *out = idx;
+        rc = 1;
+    }
+    if (closedir(d) != 0)
+        fprintf(stderr, "store: recover closedir %s: %s\n", dir, strerror(errno));
+    return rc;
 }
 
 int seglog_recover(const char *dir, uint64_t prev_boot_id)
@@ -277,16 +356,23 @@ int seglog_recover(const char *dir, uint64_t prev_boot_id)
     off_t good, pos;
     ssize_t n;
     uint64_t id;
-    int fd = -1, e;
+    uint32_t idx = 0;
+    int fd = -1, e, found;
 
     /* Walk backward from prev_boot_id for the nearest segment that actually
      * exists: a boot can bump the boot_id counter and then die (ENOSPC,
-     * killed, any other early exit) before ever creating seg-<id>-0.cs370,
-     * which would otherwise leave the real previous segment, further back,
+     * killed, any other early exit) before ever creating a segment, which
+     * would otherwise leave the real previous segment, further back,
      * permanently unrepaired. id == 0 means no earlier boot ever created
      * one either. */
     for (id = prev_boot_id; id > 0; id--) {
-        snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-0.cs370", id);
+        found = highest_index(dir, id, &idx);
+        if (found < 0)
+            return -1;
+        if (!found)
+            continue;
+
+        snprintf(seg, sizeof(seg), "seg-%" PRIu64 "-%" PRIu32 ".cs370", id, idx);
         if (join(path, sizeof(path), dir, seg) != 0)
             return -1;
 
@@ -297,6 +383,9 @@ int seglog_recover(const char *dir, uint64_t prev_boot_id)
             fprintf(stderr, "store: recover open %s: %s\n", path, strerror(errno));
             return -1;
         }
+        /* Vanished between the scan and the open (never expected within a
+         * single-threaded startup, but handled rather than failing hard):
+         * keep searching further back. */
     }
     if (id == 0)
         return 0; /* no previous segment exists at all */
@@ -435,9 +524,81 @@ int seglog_close(struct seglog *l)
     int rc = seglog_sync(l);
 
     if (l->fd >= 0 && close(l->fd) != 0) {
-        fprintf(stderr, "store: close segment: %s\n", strerror(errno));
+        int e = errno;
+        fprintf(stderr, "store: close segment: %s\n", strerror(e));
+        /* Marks l stopped here, not just logged, so a close failure during
+         * seglog_rotate() (the fd a rotation closes on its way to the next
+         * segment) can't leave state == SEGLOG_OK with fd == -1: the same
+         * bug class open_segment() now guards against on its own
+         * failures. Harmless at the final shutdown close in main.c, which
+         * already turns this return value into a bad exit status and never
+         * reads l again. */
+        stop(l, e, "close segment", 0);
         rc = -1;
     }
     l->fd = -1;
+    return rc;
+}
+
+int seglog_retain(const char *dir, uint64_t now_wall_s, uint64_t max_age_s,
+                  const char *keep_name)
+{
+    DIR *d = opendir(dir);
+    struct dirent *ent;
+    int rc = 0;
+
+    if (!d) {
+        fprintf(stderr, "store: retain opendir %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    for (;;) {
+        char path[PATH_MAX];
+        struct stat st;
+        uint64_t id, age;
+        uint32_t idx;
+        int consumed = 0;
+
+        errno = 0; /* readdir() returns NULL for both end-of-directory and error */
+        ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) {
+                fprintf(stderr, "store: retain readdir %s: %s\n", dir, strerror(errno));
+                rc = -1;
+            }
+            break;
+        }
+        if (sscanf(ent->d_name, "seg-%" SCNu64 "-%" SCNu32 ".cs370%n", &id, &idx, &consumed) != 2 ||
+            consumed != (int)strlen(ent->d_name))
+            continue; /* not a segment file: boot_id, boot_id.tmp, ... */
+        if (keep_name && strcmp(ent->d_name, keep_name) == 0)
+            continue; /* never delete the segment currently being written to */
+
+        if (join(path, sizeof(path), dir, ent->d_name) != 0) {
+            rc = -1;
+            continue;
+        }
+        if (stat(path, &st) != 0) {
+            fprintf(stderr, "store: retain stat %s: %s\n", path, strerror(errno));
+            rc = -1;
+            continue;
+        }
+        /* A negative st_mtime (before 1970) casts to a huge uint64_t, so
+         * the comparison below is false and age comes out 0 -- treated as
+         * not-yet-old, not wrapped into a bogus huge age. */
+        age = (uint64_t)st.st_mtime < now_wall_s ? now_wall_s - (uint64_t)st.st_mtime : 0;
+        if (age < max_age_s)
+            continue;
+
+        if (unlink(path) != 0) {
+            fprintf(stderr, "store: retain unlink %s: %s\n", path, strerror(errno));
+            rc = -1;
+            continue;
+        }
+        fprintf(stderr, "store retention deleted %s\n", ent->d_name);
+    }
+    if (closedir(d) != 0) {
+        fprintf(stderr, "store: retain closedir %s: %s\n", dir, strerror(errno));
+        rc = -1;
+    }
     return rc;
 }
