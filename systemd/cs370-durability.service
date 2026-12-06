@@ -1,3 +1,13 @@
+# System unit (root, /etc/systemd/system -- durability_cycle.sh itself
+# needs to force an unclean reboot via /proc/sysrq-trigger, which a user
+# unit can't do), so %h is not available the way the sibling
+# cs370-{hub,store,sensord-*}.service user units use it: %h only expands
+# for a unit tied to one user's --user instance. @CS370_REPO@ below is a
+# placeholder, substituted at install time for whichever checkout this is
+# actually being installed from -- install with:
+#   sed "s|@CS370_REPO@|$(pwd)|" systemd/cs370-durability.service \
+#     | sudo tee /etc/systemd/system/cs370-durability.service >/dev/null
+#   sudo systemctl daemon-reload
 [Unit]
 Description=cs370 durability test (#34): one boot-time measurement cycle
 After=multi-user.target
@@ -5,7 +15,7 @@ After=multi-user.target
 [Service]
 Type=oneshot
 RemainAfterExit=no
-ExecStart=/home/gerritt/work/cs370-term-project/scripts/durability_cycle.sh
+ExecStart=@CS370_REPO@/scripts/durability_cycle.sh
 
 [Install]
 WantedBy=multi-user.target

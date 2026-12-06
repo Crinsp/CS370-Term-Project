@@ -27,9 +27,14 @@ that same narrow window can legitimately report a 0.000s loss window
 (see docs/DESIGN.md section 6).
 
 Usage: python3 scripts/durability_measure.py --dir DATA_DIR --boot-id N --cut-mono-ns NANOSECONDS
-Prints exactly one line to stdout: <loss_window_s>,<corrupt_count>
-(loss_window_s is -1 if no record at all was found for that boot_id --
-unmeasurable, not zero; callers must not treat that as a clean cycle).
+Always prints exactly one line to stdout: <loss_window_s>,<corrupt_count>
+(loss_window_s is -1.000 when no record at all was found for that boot_id
+-- unmeasurable, not zero). Exit code tells a caller which case it was,
+rather than making them pattern-match the printed float: 0 for a normal
+measurement, 2 for unmeasurable (the row is still printed either way).
+Callers must not treat a nonzero exit as "ignore this row" -- it still
+needs recording -- only as "don't count this cycle as done" (see
+durability_cycle.sh's use of valid_cycles vs. the plain cycle counter).
 """
 import argparse
 import sys
@@ -39,6 +44,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools.dump_log import list_segments, read_segment, segment_boot_id  # noqa: E402
+
+NS_PER_S = 1_000_000_000
 
 # How many times to re-read from disk, and how long to wait between reads,
 # when the only corruption seen is a good-header segment with a nonzero
@@ -128,17 +135,17 @@ def measure(
 
     if last_mono_ns is None:
         return -1.0, corrupt
-    return max(0.0, (cut_mono_ns - last_mono_ns) / 1e9), corrupt
+    return max(0.0, (cut_mono_ns - last_mono_ns) / NS_PER_S), corrupt
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
     loss_window, corrupt = measure(args.dir, args.boot_id, args.cut_mono_ns)
 
+    print(f"{loss_window:.3f},{corrupt}")
     if loss_window < 0:
         print(f"durability_measure: no records found for boot_id={args.boot_id}", file=sys.stderr)
-
-    print(f"{loss_window:.3f},{corrupt}")
+        return 2
     return 0
 
 

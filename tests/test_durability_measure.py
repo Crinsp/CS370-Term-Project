@@ -187,13 +187,14 @@ class MainCliTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(out.strip(), "5.000,0")
 
-    def test_unmeasurable_cycle_is_flagged_on_stderr(self):
-        """The #34 review also flagged that an unmeasurable cycle (-1) must
-        not read as a silent, clean one -- main() prints to stderr rather
-        than exiting 0 with nothing to show for it."""
+    def test_unmeasurable_cycle_is_flagged_by_exit_code_and_stderr(self):
+        """The #34 review flagged that an unmeasurable cycle (-1) must not
+        read as a silent, clean one -- and that a caller shouldn't have to
+        pattern-match the printed float to tell. main() exits 2 (not 0)
+        and prints to stderr, while still printing the row either way."""
         with tempfile.TemporaryDirectory() as d:
             rc, out, err = self.run_main(d, 1, 100)
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 2)
             self.assertEqual(out.strip(), "-1.000,0")
             self.assertIn("no records found", err)
 

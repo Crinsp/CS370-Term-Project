@@ -123,6 +123,23 @@ atomic_write() {
     fsync_path "$dir" dir
 }
 
+# Writes every field of $STATE_FILE from the globals currently in scope,
+# in one atomic_write call. All three call sites below need the exact
+# same set of fields (adding one, e.g. last_boot_id, used to mean editing
+# three near-identical heredoc blocks in lockstep -- this is the one
+# place that now needs it).
+save_state() {
+    atomic_write "$STATE_FILE" "cycle=$cycle
+valid_cycles=$valid_cycles
+boot_attempt=$boot_attempt
+last_boot_id=$last_boot_id
+pending_cut_ts=$pending_cut_ts
+pending_cut_mono_ns=$pending_cut_mono_ns
+pending_boot_id=$pending_boot_id
+pending_run_seconds=$pending_run_seconds
+"
+}
+
 # Stop condition 1: sentinel, checked before anything else.
 if [ -e "$DONE_FILE" ]; then
     echo "cs370-durability: DONE sentinel present, nothing to do"
@@ -131,11 +148,13 @@ fi
 
 # cycle=N (attempt label, every pending cut gets the next one, measured or
 # not) valid_cycles=N (successfully measured cycles -- gates stopping)
-# boot_attempt=N  pending_cut_ts=  pending_cut_mono_ns=  pending_boot_id=
-# pending_run_seconds=
+# boot_attempt=N  last_boot_id=N (highest $DATA_DIR/boot_id ever accepted
+# as a real cut -- see the stale-boot_id check below)  pending_cut_ts=
+# pending_cut_mono_ns=  pending_boot_id=  pending_run_seconds=
 cycle=0
 valid_cycles=0
 boot_attempt=0
+last_boot_id=0
 pending_cut_ts=""
 pending_cut_mono_ns=""
 pending_boot_id=""
@@ -146,18 +165,11 @@ if [ -f "$STATE_FILE" ]; then
 fi
 
 # Stop condition 3: boot-attempt cap, independent of the cycle counter
-# below. Persisted immediately (own atomic_write) so it reflects every
+# below. Persisted immediately (own save_state call) so it reflects every
 # boot that reached this point, even one that dies before cycle itself
 # would advance.
 boot_attempt=$((boot_attempt + 1))
-atomic_write "$STATE_FILE" "cycle=$cycle
-valid_cycles=$valid_cycles
-boot_attempt=$boot_attempt
-pending_cut_ts=$pending_cut_ts
-pending_cut_mono_ns=$pending_cut_mono_ns
-pending_boot_id=$pending_boot_id
-pending_run_seconds=$pending_run_seconds
-"
+save_state
 if [ "$boot_attempt" -gt "$MAX_BOOT_ATTEMPTS" ]; then
     echo "cs370-durability: boot_attempt $boot_attempt exceeds the $MAX_BOOT_ATTEMPTS cap (valid_cycles=$valid_cycles), stopping" >&2
     stop_for_good
@@ -181,15 +193,40 @@ fi
 if [ -n "$pending_cut_ts" ]; then
     echo "cs370-durability: measuring cycle $cycle (boot_id=$pending_boot_id, cut at $pending_cut_ts / mono ${pending_cut_mono_ns}ns, waited ${pending_run_seconds}s)"
     sleep "$SETTLE_SECONDS"
+
+    # Exit code, not pattern-matching the printed float, is what tells us
+    # which case this was: 0 (measured), 2 (unmeasurable -- a real,
+    # expected outcome, not an error), anything else (durability_measure.py
+    # itself crashed, not one of its two documented outcomes). `set +e`
+    # around just this call so we can branch on exit 2 without `set -e`
+    # treating it as this script's own failure.
+    set +e
     result="$(python3 "$REPO/scripts/durability_measure.py" \
         --dir "$DATA_DIR" --boot-id "$pending_boot_id" --cut-mono-ns "$pending_cut_mono_ns")"
-    echo "cs370-durability: cycle $cycle result: $result"
-    case "$result" in
-        -1.*)
+    measure_rc=$?
+    set -e
+    echo "cs370-durability: cycle $cycle result: $result (durability_measure.py exit $measure_rc)"
+    case "$measure_rc" in
+        0)
+            valid_cycles=$((valid_cycles + 1))
+            ;;
+        2)
             echo "cs370-durability: cycle $cycle UNMEASURABLE -- no record found for boot_id=$pending_boot_id; this is a failed cycle, not a clean one, and does not count toward valid_cycles" >&2
             ;;
         *)
-            valid_cycles=$((valid_cycles + 1))
+            # Not one of durability_measure.py's two documented exit
+            # codes: a real crash. Previously this would have silently
+            # aborted the whole boot via `set -e` (pending_cut_ts left
+            # set, so the next boot retries this identical measurement --
+            # safe, bounded by MAX_BOOT_ATTEMPTS, but burns through that
+            # budget retrying one deterministic failure instead of
+            # distinct cycles, and the crash itself would only ever have
+            # appeared in this boot's volatile journal, gone by the next
+            # unclean reboot). Logging it here first, then re-raising the
+            # same way, keeps that same bounded-safe behavior but makes it
+            # visible instead of silent.
+            echo "cs370-durability: cycle $cycle durability_measure.py failed unexpectedly (exit $measure_rc), not 0 or 2 -- not counted, not recorded; this boot's pending state is unchanged, so the next boot retries the identical measurement" >&2
+            exit "$measure_rc"
             ;;
     esac
 
@@ -218,14 +255,7 @@ $new_row"
     pending_cut_mono_ns=""
     pending_boot_id=""
     pending_run_seconds=""
-    atomic_write "$STATE_FILE" "cycle=$cycle
-valid_cycles=$valid_cycles
-boot_attempt=$boot_attempt
-pending_cut_ts=$pending_cut_ts
-pending_cut_mono_ns=$pending_cut_mono_ns
-pending_boot_id=$pending_boot_id
-pending_run_seconds=$pending_run_seconds
-"
+    save_state
 
     if [ "$valid_cycles" -ge "$CYCLES" ]; then
         echo "cs370-durability: $valid_cycles/$CYCLES valid cycles done ($cycle attempts total), stopping"
@@ -239,21 +269,32 @@ echo "cs370-durability: cycle $cycle, letting the pipeline write for ${RUN_SECON
 sleep "$RUN_SECONDS"
 
 boot_id="$(cat "$DATA_DIR/boot_id" 2>/dev/null || true)"
-if [ -z "$boot_id" ]; then
-    echo "cs370-durability: no $DATA_DIR/boot_id yet (store hasn't started) -- skipping this boot, not counted as a cycle" >&2
+# $DATA_DIR/boot_id is not created fresh each boot -- seglog_next_boot_id()
+# (src/store/seglog.c) reads the existing counter and rewrites it +1 at
+# store startup, so the file persists the *previous* boot's id across a
+# boot where the store is slow to start or never starts at all. The old
+# "-z" check alone only ever catches a boot with no boot_id file at all
+# (a brand new $DATA_DIR); on a normal boot it already holds last boot's
+# number, so a dead/slow store here would read as a valid-looking boot_id
+# that is actually stale -- recording it as pending_boot_id would have
+# the *next* boot measure last boot's already-counted segments instead of
+# this boot's, and could print a plausible (wrong) loss window instead of
+# -1. Comparing against the highest boot_id this script has ever actually
+# cut with (last_boot_id, strictly monotonic -- see seglog_next_boot_id)
+# catches that: a real new boot always reads a strictly greater number.
+if [ -z "$boot_id" ] || [ "$boot_id" -le "$last_boot_id" ]; then
+    echo "cs370-durability: no fresh $DATA_DIR/boot_id yet (store hasn't started, or boot_id=$boot_id is stale vs. last_boot_id=$last_boot_id) -- skipping this boot, not counted as a cycle" >&2
     exit 0
 fi
 
 cut_ts="$(now_s)"
 cut_mono_ns="$(now_mono_ns)"
-atomic_write "$STATE_FILE" "cycle=$cycle
-valid_cycles=$valid_cycles
-boot_attempt=$boot_attempt
-pending_cut_ts=$cut_ts
-pending_cut_mono_ns=$cut_mono_ns
-pending_boot_id=$boot_id
-pending_run_seconds=$RUN_SECONDS
-"
+last_boot_id="$boot_id"
+pending_cut_ts="$cut_ts"
+pending_cut_mono_ns="$cut_mono_ns"
+pending_boot_id="$boot_id"
+pending_run_seconds="$RUN_SECONDS"
+save_state
 
 echo "cs370-durability: cutting now (boot_id=$boot_id, cut_ts=$cut_ts, cut_mono_ns=$cut_mono_ns)"
 echo b > "$SYSRQ_TRIGGER"

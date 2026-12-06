@@ -99,8 +99,8 @@ rm -rf "$STATE_DIR"
 export CS370_DURABILITY_MAX_BOOT_ATTEMPTS=2
 export CS370_DURABILITY_CYCLES=100  # never reachable here: no boot_id ever appears
 rm -f "$DATA_DIR/boot_id"
-run_boot; assert_boot "boot_attempt 1/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no $DATA_DIR/boot_id yet"
-run_boot; assert_boot "boot_attempt 2/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no $DATA_DIR/boot_id yet"
+run_boot; assert_boot "boot_attempt 1/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no fresh $DATA_DIR/boot_id yet"
+run_boot; assert_boot "boot_attempt 2/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no fresh $DATA_DIR/boot_id yet"
 run_boot; assert_boot "boot_attempt cap trips" 1 "$BOOT_RC" "$BOOT_OUTPUT" "exceeds the 2 cap"
 [ -e "$STATE_DIR/DONE" ] || fail "boot_attempt cap: stop_for_good should have left a DONE sentinel"
 unset CS370_DURABILITY_MAX_BOOT_ATTEMPTS
@@ -169,5 +169,43 @@ echo "ok: boot D + results.csv shape"
 # prevents a further boot from doing anything at all.
 run_boot
 assert_boot "boot E: DONE from boot D stops further boots" 0 "$BOOT_RC" "$BOOT_OUTPUT" "DONE sentinel present"
+
+# --- Test 4: a stale $DATA_DIR/boot_id must not be recorded as a new cut ---
+# (#34 review: seglog_next_boot_id() rewrites boot_id at store startup, so
+# the file persists the *previous* boot's number across a boot where the
+# store is slow or never starts -- the old "-z" check alone only caught a
+# totally fresh data dir, not this.)
+rm -rf "$STATE_DIR"
+rm -f "$DATA_DIR"/seg-*.cs370 "$DATA_DIR/boot_id"
+unset CS370_DURABILITY_MAX_BOOT_ATTEMPTS
+export CS370_DURABILITY_CYCLES=100  # not what this test is about; keep it from ever tripping
+export CS370_DURABILITY_MAX_BOOT_ATTEMPTS=20
+
+# Boot F: first-ever cut, boot_id=300 accepted (nothing to be stale
+# against yet) -- establishes last_boot_id=300.
+write_boot_id 300
+run_boot
+assert_boot "boot F: first cut, boot_id=300 accepted" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=300"
+
+# Boot G: boot_id=300's segment is in place (so the *measurement* half of
+# this boot succeeds), but $DATA_DIR/boot_id was never updated -- the
+# store this boot is modeled as dead/slow. Must measure cycle 0 for real,
+# then refuse to treat the still-300 file as a new cut.
+write_segment 300 1
+run_boot
+assert_boot "boot G: measures cycle 0, then refuses the stale boot_id" 0 "$BOOT_RC" "$BOOT_OUTPUT" "stale vs. last_boot_id=300"
+case "$BOOT_OUTPUT" in *"cutting now"*) fail "boot G: must not have cut again on a stale boot_id:
+$BOOT_OUTPUT" ;; esac
+# shellcheck disable=SC1090
+( . "$STATE_DIR/state"
+  [ "$valid_cycles" -eq 1 ] || fail "after boot G: valid_cycles should be 1, got $valid_cycles"
+  [ "$last_boot_id" -eq 300 ] || fail "after boot G: last_boot_id should stay 300 (the stale read must not update it), got $last_boot_id"
+  [ -z "$pending_cut_ts" ] || fail "after boot G: no new cut should be pending on a stale boot_id" )
+
+# Boot H: the store finally starts under a real new boot_id (301) --
+# must now be accepted and cut.
+write_boot_id 301
+run_boot
+assert_boot "boot H: fresh boot_id=301 is accepted after the stale skip" 1 "$BOOT_RC" "$BOOT_OUTPUT" "cutting now (boot_id=301"
 
 echo "all durability_cycle.sh tests passed"
