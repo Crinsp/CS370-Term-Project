@@ -171,11 +171,12 @@ int seglog_close(struct seglog *l);
  * inject any "now" and threshold without writing 8 MiB or waiting 14 days.
  * Logs "store retention deleted <name>" per file removed. A file that does
  * not match the seg-<id>-<n>.cs370 pattern (boot_id, boot_id.tmp, ...) is
- * left alone. A single file's stat/unlink failure is logged and the sweep
- * continues past it rather than stopping, but still makes the overall
- * return -1 (as does a directory that could not be scanned at all), so the
- * caller can tell the sweep was not fully clean even though it kept going;
- * treat this as advisory, not fatal. */
+ * left alone. A single file's stat/unlink failure, or a readdir() failure
+ * partway through the scan, is logged and the sweep continues past it
+ * rather than stopping, but still makes the overall return -1 (as does a
+ * directory that could not be opened at all), so the caller can tell the
+ * sweep was not fully clean even though it kept going; treat this as
+ * advisory, not fatal. */
 int seglog_retain(const char *dir, uint64_t now_wall_s, uint64_t max_age_s,
                   const char *keep_name);
 

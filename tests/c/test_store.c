@@ -769,6 +769,80 @@ static void test_retention_via_store(void)
     CHECK(log_has("store retention deleted seg-1-0.cs370"));
     CHECK(seg_size("seg-1-0.cs370") == -1);
     expect_segment("seg-2-0.cs370", 2, 50, 52); /* the active segment is never swept */
+    unsetenv("CS370_RETENTION_DAYS");
+    finish_case(before);
+}
+
+/* CS370_SEGLOG_MAX_BYTES above off_t's range would otherwise wrap negative,
+ * making seglog_should_rotate() true for every size: the override is
+ * rejected and logged instead, falling back to the 8 MiB default. */
+static void test_rotation_bytes_override_rejects_huge(void)
+{
+    int before = failures;
+    pid_t pid;
+    int fd;
+
+    use_case_dir("rotate-huge");
+    setenv("CS370_SEGLOG_MAX_BYTES", "9223372036854775808" /* INT64_MAX + 1 */, 1);
+
+    pid = start_store();
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 3);
+        CHECK(wait_counts(pid, 3, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("CS370_SEGLOG_MAX_BYTES=9223372036854775808 is not a number"));
+    expect_segment("seg-1-0.cs370", 1, 0, 3); /* no rotation: fell back to the default */
+
+    unsetenv("CS370_SEGLOG_MAX_BYTES");
+    finish_case(before);
+}
+
+/* CS370_RETENTION_DAYS large enough that days * 86400 would wrap uint64_t
+ * could come out tiny, deleting everything: the override is rejected and
+ * logged instead, falling back to the 14-day default. */
+static void test_retention_days_override_rejects_huge(void)
+{
+    int before = failures;
+    char p[PATH_MAX];
+    struct utimbuf tb;
+    pid_t pid;
+    int fd;
+
+    use_case_dir("retain-huge");
+    setenv("CS370_RETENTION_DAYS", "99999999999999999" /* > UINT64_MAX / 86400 */, 1);
+
+    pid = start_store(); /* boot 1 */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 0, 2);
+        CHECK(wait_counts(pid, 2, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    snprintf(p, sizeof(p), "%s/seg-1-0.cs370", data_dir);
+    tb.actime = tb.modtime = time(NULL) - 2 * 24 * 3600; /* 2 days: well within 14 */
+    CHECK(utime(p, &tb) == 0);
+
+    pid = start_store(); /* boot 2: would delete everything if the override had wrapped tiny */
+    fd = connect_store();
+    CHECK(pid > 0 && fd >= 0);
+    if (fd >= 0) {
+        send_range(fd, 50, 51);
+        CHECK(wait_counts(pid, 1, 0, 0));
+        close(fd);
+    }
+    CHECK(stop_store(pid) == 0);
+
+    CHECK(log_has("CS370_RETENTION_DAYS=99999999999999999 is not a number"));
+    CHECK(!log_has("store retention deleted")); /* fell back to 14 days, not near-zero */
+    expect_segment("seg-1-0.cs370", 1, 0, 2); /* survived: the bad override never took effect */
 
     unsetenv("CS370_RETENTION_DAYS");
     finish_case(before);
@@ -793,6 +867,8 @@ int main(void)
     test_recover_boot_id_gap();
     test_rotation_via_store();
     test_retention_via_store();
+    test_rotation_bytes_override_rejects_huge();
+    test_retention_days_override_rejects_huge();
 
     if (rmdir(base) != 0)
         perror("rmdir test dir");

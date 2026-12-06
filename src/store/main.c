@@ -189,12 +189,14 @@ static int data_dir(char *buf, size_t len)
     return make_dirs(buf);
 }
 
-/* Parses env as a positive decimal into *out; leaves *out at the caller's
- * default and logs a warning if env is unset, empty, zero or malformed.
- * A bad override never fails startup, the same way a bad CS370_DATA_DIR
- * value would (that one just gets used as a path and fails later; this one
- * is checked up front since it feeds arithmetic, not a path). */
-static void env_override_u64(const char *env_name, uint64_t *out)
+/* Parses env as a decimal in [1, max] into *out; leaves *out at the
+ * caller's default and logs a warning if env is unset, empty, zero,
+ * malformed, or over max. A bad override never fails startup, the same
+ * way a bad CS370_DATA_DIR value would (that one just gets used as a path
+ * and fails later; this one is checked up front since it feeds
+ * arithmetic, not a path) -- max keeps that arithmetic (an off_t cast, a
+ * days-to-seconds multiply) from overflowing or going negative. */
+static void env_override_u64(const char *env_name, uint64_t max, uint64_t *out)
 {
     const char *env = getenv(env_name);
     unsigned long long v;
@@ -204,31 +206,35 @@ static void env_override_u64(const char *env_name, uint64_t *out)
         return;
     errno = 0;
     v = strtoull(env, &end, 10);
-    if (errno != 0 || *end != '\0' || v == 0) {
-        fprintf(stderr, "store: %s=%s is not a positive number, using the default\n", env_name,
-                env);
+    if (errno != 0 || *end != '\0' || v == 0 || v > max) {
+        fprintf(stderr, "store: %s=%s is not a number from 1 to %" PRIu64 ", using the default\n",
+                env_name, env, max);
         return;
     }
     *out = v;
 }
 
 /* Rotate once the segment reaches this many bytes; CS370_SEGLOG_MAX_BYTES
- * overrides the DESIGN.md default (8 MiB) so tests don't write that much. */
+ * overrides the DESIGN.md default (8 MiB) so tests don't write that much.
+ * Capped at INT64_MAX: off_t is signed, and a larger value would wrap
+ * negative, making seglog_should_rotate() true for every size. */
 static off_t segment_max_bytes(void)
 {
     uint64_t v = SEGLOG_MAX_BYTES_DEFAULT;
 
-    env_override_u64("CS370_SEGLOG_MAX_BYTES", &v);
+    env_override_u64("CS370_SEGLOG_MAX_BYTES", (uint64_t)INT64_MAX, &v);
     return (off_t)v;
 }
 
 /* Delete segments older than this many days; CS370_RETENTION_DAYS
- * overrides the DESIGN.md default (14) so tests don't wait that long. */
+ * overrides the DESIGN.md default (14) so tests don't wait that long.
+ * Capped so days * 86400 cannot wrap uint64_t: a wrapped value could come
+ * out tiny, turning "keep 14 days" into "delete everything immediately". */
 static uint64_t retention_seconds(void)
 {
     uint64_t days = RETENTION_DAYS_DEFAULT;
 
-    env_override_u64("CS370_RETENTION_DAYS", &days);
+    env_override_u64("CS370_RETENTION_DAYS", UINT64_MAX / (24ull * 3600ull), &days);
     return days * 24ull * 3600ull;
 }
 

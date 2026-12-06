@@ -230,10 +230,11 @@ static void test_append_and_sync(void)
     if (f)
         fclose(f);
 
-    /* The same boot_id never reopens (and so never overwrites) a segment. */
+    /* The same boot_id never reopens (and so never overwrites) a segment.
+     * Any create failure, not just ENOSPC, now marks the log stopped. */
     errno = 0;
     CHECK(seglog_open(&l, dir, 7, 0, NULL, 0) == -1 && errno == EEXIST);
-    CHECK(l.state == SEGLOG_OK && l.fd == -1);
+    CHECK(l.state == SEGLOG_FAILED && l.fd == -1);
     CHECK(file_size(name) == (off_t)(sizeof(h) + (SEGLOG_SYNC_EVERY + 1) * sizeof(got)));
     remove_file(name);
 }
@@ -516,6 +517,31 @@ static void test_should_rotate(void)
     remove_file(name);
 }
 
+/* A rotation failure for any reason, not just ENOSPC, must leave the log
+ * visibly stopped rather than reporting state=ok with a dead fd: a
+ * directory sitting where the next segment should go makes the create
+ * fail EEXIST (not ENOSPC), and seglog_rotate() must still mark it. */
+static void test_rotate_failure_marks_stopped(void)
+{
+    struct seglog l;
+    struct cs370_record r = rec(0);
+    char name0[64], blocker[PATH_MAX];
+
+    CHECK(seglog_open(&l, dir, 60, 0, name0, sizeof(name0)) == 0);
+    path_of(blocker, sizeof(blocker), "seg-60-1.cs370");
+    CHECK(mkdir(blocker, 0700) == 0); /* makes the next index's create() fail */
+
+    errno = 0;
+    CHECK(seglog_rotate(&l, dir, 0, NULL, 0) == -1 && errno == EEXIST);
+    CHECK(l.fd == -1);
+    CHECK(l.state == SEGLOG_FAILED); /* not SEGLOG_OK: stop() ran either way */
+    CHECK(!seglog_should_rotate(&l, 0));
+    CHECK(seglog_append(&l, &r, 0) == -1); /* refused, not silently dropped */
+
+    CHECK(rmdir(blocker) == 0);
+    remove_file(name0);
+}
+
 /* Rotation closes the current segment (fully synced) and opens the next
  * index under the same boot_id; appended stays cumulative across it, since
  * it counts records for the boot, not the file. */
@@ -754,6 +780,7 @@ int main(void)
     test_recover_bad_header();
     test_recover_open_failure();
     test_should_rotate();
+    test_rotate_failure_marks_stopped();
     test_rotate();
     test_rotate_sequence();
     test_recover_after_rotation();

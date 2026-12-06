@@ -235,8 +235,12 @@ static int open_segment(struct seglog *l, const char *dir, uint64_t boot_id, uin
     if (fd < 0) {
         e = errno;
         fprintf(stderr, "store: create %s: %s\n", path, strerror(e));
-        if (e == ENOSPC)
-            stop(l, e, "create segment", 0);
+        /* Marks l stopped for any reason, not just ENOSPC: on rotation
+         * (unlike seglog_open(), whose caller treats any failure as fatal
+         * to startup regardless) a non-ENOSPC error would otherwise leave
+         * l->state == SEGLOG_OK with no fd, so seglog_append() keeps
+         * failing (correctly) but the heartbeat keeps reporting "ok". */
+        stop(l, e, "create segment", 0);
         errno = e;
         return -1;
     }
@@ -268,8 +272,7 @@ fail:
     close_quiet(fd, path);
     if (unlink(path) != 0)
         fprintf(stderr, "store: unlink %s: %s\n", path, strerror(errno));
-    if (e == ENOSPC)
-        stop(l, e, "segment header", 0);
+    stop(l, e, "segment header", 0); /* any reason, not just ENOSPC; see above */
     errno = e;
     return -1;
 }
@@ -304,22 +307,34 @@ int seglog_rotate(struct seglog *l, const char *dir, uint64_t wall_s, char *name
  * torn tail (earlier ones were cleanly closed, fully synced, before the
  * boot rotated away from them), so recovery must not assume index 0.
  * Returns 1 and sets *out if boot_id has at least one segment, 0 (not an
- * error) if it has none, -1 if dir could not be scanned (logged). */
+ * error) if it has none, -1 if dir could not be opened or scanned (logged;
+ * a scan that fails partway through may have missed the true highest
+ * index, so this is -1 even if it found one before the failure). */
 static int highest_index(const char *dir, uint64_t boot_id, uint32_t *out)
 {
     DIR *d = opendir(dir);
     struct dirent *ent;
-    int found = 0;
+    int found = 0, rc;
 
     if (!d) {
         fprintf(stderr, "store: recover opendir %s: %s\n", dir, strerror(errno));
         return -1;
     }
-    while ((ent = readdir(d)) != NULL) {
+    rc = found;
+    for (;;) {
         uint64_t id;
         uint32_t idx;
         int consumed = 0;
 
+        errno = 0; /* readdir() returns NULL for both end-of-directory and error */
+        ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) {
+                fprintf(stderr, "store: recover readdir %s: %s\n", dir, strerror(errno));
+                rc = -1;
+            }
+            break;
+        }
         if (sscanf(ent->d_name, "seg-%" SCNu64 "-%" SCNu32 ".cs370%n", &id, &idx, &consumed) != 2)
             continue;
         if (consumed != (int)strlen(ent->d_name) || id != boot_id)
@@ -327,10 +342,11 @@ static int highest_index(const char *dir, uint64_t boot_id, uint32_t *out)
         if (!found || idx > *out)
             *out = idx;
         found = 1;
+        rc = found;
     }
     if (closedir(d) != 0)
         fprintf(stderr, "store: recover closedir %s: %s\n", dir, strerror(errno));
-    return found;
+    return rc;
 }
 
 int seglog_recover(const char *dir, uint64_t prev_boot_id)
@@ -528,13 +544,22 @@ int seglog_retain(const char *dir, uint64_t now_wall_s, uint64_t max_age_s,
         fprintf(stderr, "store: retain opendir %s: %s\n", dir, strerror(errno));
         return -1;
     }
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
         char path[PATH_MAX];
         struct stat st;
         uint64_t id, age;
         uint32_t idx;
         int consumed = 0;
 
+        errno = 0; /* readdir() returns NULL for both end-of-directory and error */
+        ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) {
+                fprintf(stderr, "store: retain readdir %s: %s\n", dir, strerror(errno));
+                rc = -1;
+            }
+            break;
+        }
         if (sscanf(ent->d_name, "seg-%" SCNu64 "-%" SCNu32 ".cs370%n", &id, &idx, &consumed) != 2 ||
             consumed != (int)strlen(ent->d_name))
             continue; /* not a segment file: boot_id, boot_id.tmp, ... */
