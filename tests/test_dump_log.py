@@ -172,6 +172,16 @@ class DecodeHeaderTests(unittest.TestCase):
         self.assertFalse(h.crc_ok)
         self.assertFalse(h.ok)
 
+    def test_unsupported_version(self):
+        # A good magic and CRC, but a version this module doesn't know how
+        # to decode records for: must not be treated as ok, since a
+        # different layout could still decode as plausible-looking values.
+        h = dl.decode_header(pack_header(version=2))
+        self.assertTrue(h.magic_ok)
+        self.assertTrue(h.crc_ok)
+        self.assertFalse(h.version_ok)
+        self.assertFalse(h.ok)
+
 
 class ListSegmentsTests(unittest.TestCase):
     def test_numeric_not_lexicographic_order(self):
@@ -317,6 +327,41 @@ class MainCliTests(unittest.TestCase):
                 f.write(data)
             rc, _ = self.run_main(d)
             self.assertEqual(rc, 0)
+
+    def test_unsupported_version_is_reported_and_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = pack_header(boot_id=1, version=2) + pack_record(seq=1, source=1, lux=1.0)
+            with open(os.path.join(d, "seg-1-0.cs370"), "wb") as f:
+                f.write(data)
+            rc, output = self.run_main(d)
+            self.assertEqual(rc, 1)
+            self.assertEqual(output, "")  # the file is skipped entirely, records included
+
+    def test_structurally_invalid_record_through_main(self):
+        # decode_record() is covered at the unit level (StructuralValidityTests);
+        # this is the main() wiring: exit code and the printed INVALID label.
+        with tempfile.TemporaryDirectory() as d:
+            data = pack_header(boot_id=1) + pack_record(seq=1, source=9)  # unknown source
+            with open(os.path.join(d, "seg-1-0.cs370"), "wb") as f:
+                f.write(data)
+            rc, output = self.run_main(d)
+            self.assertEqual(rc, 1)
+            self.assertIn("INVALID", output)
+
+    def test_filters_keep_matching_records_and_drop_others(self):
+        with tempfile.TemporaryDirectory() as d:
+            keep = pack_record(seq=1, source=1, lux=1.0, wall_s=1700000000)
+            drop_source = pack_record(seq=2, source=0, temp_c=200, rh=500, wall_s=1700000000)
+            drop_since = pack_record(seq=3, source=1, lux=2.0, wall_s=1)
+            data = pack_header(boot_id=1) + keep + drop_source + drop_since
+            with open(os.path.join(d, "seg-1-0.cs370"), "wb") as f:
+                f.write(data)
+
+            rc, output = self.run_main(d, ["--source", "light", "--since", "1699999999"])
+            self.assertEqual(rc, 0)
+            self.assertIn("seq=1", output)
+            self.assertNotIn("seq=2", output)
+            self.assertNotIn("seq=3", output)
 
     def test_listdir_failure_is_logged_not_a_crash(self):
         with tempfile.TemporaryDirectory() as d:

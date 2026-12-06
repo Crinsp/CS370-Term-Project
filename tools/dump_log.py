@@ -14,6 +14,16 @@ CLI below.
 the store (src/store/main.c). --since takes a unix timestamp or an
 ISO-8601 datetime and filters on the record's wall_s (advisory: the clock
 can jump, same as the store's own doc comments say).
+
+Reading while the store is live: the segment it is currently appending to
+can be read mid-write. In practice this should not produce a torn
+trailing record -- the store's own writes are whole 32-byte records, and
+a single write() of that size is atomic against a concurrent reader on a
+regular file -- but a retried short write (EINTR, ENOSPC) could in
+principle still be caught mid-record. Trailing bytes are reported as
+possible corruption either way, since the newest segment is also the one
+most likely to show a genuine crash's torn tail, and softening that
+check would hide the real case along with the rare transient one.
 """
 import argparse
 import math
@@ -29,6 +39,7 @@ from pathlib import Path
 RECORD_SIZE = 32
 HEADER_SIZE = 32
 MAGIC = b"CS370SEG"
+SEGLOG_VERSION = 1  # src/store/seglog.h
 
 # Little-endian, no padding: matches the C structs' field order exactly
 # (src/common/record.h, src/store/seglog.h both choose field order so
@@ -60,8 +71,16 @@ class SegmentHeader:
     crc_ok: bool
 
     @property
+    def version_ok(self) -> bool:
+        """False for any version but the one this module knows how to
+        decode records for: a different version's records could have a
+        different layout, which this would otherwise decode under the
+        current one and get plausible-looking but wrong values."""
+        return self.version == SEGLOG_VERSION
+
+    @property
     def ok(self) -> bool:
-        return self.magic_ok and self.crc_ok
+        return self.magic_ok and self.crc_ok and self.version_ok
 
 
 @dataclass
@@ -230,16 +249,21 @@ def _format_record(seg_name: str, r: Record) -> str:
     parts = [seg_name, f"wall={_format_wall(r.wall_s)}", f"seq={r.seq}", r.source_name]
     if r.is_missing:
         parts.append("MISSING")
-    elif r.source_name == "dht":
+    elif r.source == SOURCE_DHT:
         parts.append(f"temp={r.temp_c:.1f}C")
         parts.append(f"rh={r.rh:.1f}%")
-    elif r.source_name == "light":
+    elif r.source == SOURCE_LIGHT:
         parts.append(f"lux={r.lux:.1f}")
-    labels = r.labels()
-    # MISSING is already in parts above; avoid printing it twice.
-    extra = " ".join(t for t in labels.split() if t != "MISSING")
+
+    # MISSING is already in parts above; everything else labels() would
+    # add (FAKE, SUSPECT, INVALID) goes on the end if any apply.
+    extra = [tag for tag, present in (
+        ("FAKE", r.is_fake),
+        ("SUSPECT", r.is_suspect),
+        ("INVALID", not r.is_valid),
+    ) if present]
     if extra:
-        parts.append(extra)
+        parts.append(" ".join(extra))
     return "  ".join(parts)
 
 
@@ -308,7 +332,9 @@ def main(argv=None) -> int:
             problems = True
             continue
         if not seg.header.ok:
-            print(f"{seg_name}: bad header (magic/CRC), skipping file", file=sys.stderr)
+            print(
+                f"{seg_name}: bad header (magic/CRC/version), skipping file", file=sys.stderr
+            )
             problems = True
             continue
         for r in seg.records:
