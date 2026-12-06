@@ -439,13 +439,24 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
 /* Fills r with one real TSL2591 reading. If s->light_fd is down (never
  * opened successfully, or closed after a previous read failure), reinit
  * is attempted first, right here before the read -- DESIGN.md's
- * failure-mode table's "reinit device". Any failure, whether from that
- * reinit or from the read itself, becomes a MISSING record, logged as
- * `light err errno=<n>` (that table's fixed line for an I2C error) with
- * which step failed appended for field debugging; the fd is closed and
- * cleared so the next sample retries init again. A saturated channel is
- * flagged SUSPECT -- the only SUSPECT rule issue #31 asks for (scope
- * decision: docs/DESIGN.md section 4). */
+ * failure-mode table's "reinit device". A genuine I2C failure, from
+ * either step, becomes a MISSING record logged as `light err errno=<n>`
+ * (that table's fixed line) with which step failed appended; the fd is
+ * closed and cleared so the next sample retries init.
+ *
+ * light_i2c_read_channels() failing with EAGAIN specifically (AVALID not
+ * set yet) is not that: it means the conversion that ENABLE just
+ * (re)started -- whether from the reinit just above, or from
+ * sensord_init() at startup -- has not finished its ~100 ms yet. Closing
+ * and reiniting on THIS failure would restart that same conversion again
+ * right before the next sample's immediate read, which would hit the
+ * same EAGAIN again, forever: once any genuine error forced one reinit,
+ * light would stay MISSING until the whole process restarted. Instead,
+ * the fd is left open and nothing is logged as an error; the next
+ * sample, a full period later, reads the same fd with the conversion
+ * long since finished. A saturated channel is flagged SUSPECT -- the
+ * only SUSPECT rule issue #31 asks for (scope decision: docs/DESIGN.md
+ * section 4). */
 static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
 {
     uint16_t c0, c1;
@@ -471,10 +482,14 @@ static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_
     if (light_i2c_read_channels(s->light_fd, &c0, &c1) != 0) {
         int e = errno;
 
-        fprintf(stderr, "light err errno=%d (%s) step=read\n", e, strerror(e));
         r->flags = CS370_FLAG_MISSING;
-        light_i2c_close(s->light_fd);
-        s->light_fd = -1; /* next sample retries light_i2c_init() */
+        if (e == EAGAIN) {
+            fprintf(stderr, "light not ready yet, retrying\n");
+        } else {
+            fprintf(stderr, "light err errno=%d (%s) step=read\n", e, strerror(e));
+            light_i2c_close(s->light_fd);
+            s->light_fd = -1; /* next sample retries light_i2c_init() */
+        }
         cs370_record_seal(r);
         return;
     }
