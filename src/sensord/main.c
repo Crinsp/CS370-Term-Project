@@ -7,9 +7,8 @@
  * /proc/device-tree/model says this is a Raspberry Pi (same rule as
  * sensors/__init__.py's get_sensors(), so a dev machine and the Pi agree).
  * dht's real backend reads the kernel's dht11 IIO driver through sysfs
- * (dht_iio.c, docs/DESIGN.md section 5); light's real backend is not
- * implemented yet and logs and exits 1, the same shape as a missing dht11
- * overlay in the failure-mode table.
+ * (dht_iio.c, docs/DESIGN.md section 5); light's real backend reads the
+ * TSL2591 over raw I2C (light_i2c.c, same section).
  *
  * sensord does not buffer. While the hub is down, or its socket is full,
  * every sample is dropped and counted (never held for later); seq still
@@ -26,8 +25,8 @@
  * out of this change's scope.
  *
  * Signals: SIGTERM/SIGINT stop it; SIGUSR1 prints a heartbeat line now.
- * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock failure
- * (or on real hardware, not implemented yet), 2 on a bad command line.
+ * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock
+ * failure, 2 on a bad command line.
  *
  * File layout (each section only uses what is defined above it):
  *   1. constants and types   4. fake/real generators   7. poll loop
@@ -50,6 +49,7 @@
 
 #include "dht_iio.h"
 #include "ipc.h"
+#include "light_i2c.h"
 #include "record.h"
 
 /* ------------------------------------------------------------------------
@@ -61,6 +61,14 @@
 #define HEARTBEAT_NS (30ull * NS_PER_S) /* CLAUDE.md: heartbeat within 60 s */
 #define DROP_LOG_NS  (10ull * NS_PER_S) /* at most one drop line per 10 s */
 #define DHT_PERIOD_NS (2ull * NS_PER_S) /* 0.5 Hz, docs/DESIGN.md */
+#define LIGHT_PERIOD_NS (NS_PER_S / 2)  /* 2 Hz, docs/DESIGN.md */
+
+/* The TSL2591's first conversion after ENABLE takes about 100 ms
+ * (light_i2c.c); delaying the very first real sample by this much avoids
+ * a startup sample landing inside that window and coming back MISSING
+ * for no real reason. Margin over the datasheet figure, not tied to it. */
+#define LIGHT_INIT_SETTLE_NS (120ull * NS_PER_MS)
+
 #define FAKE_PI      3.14159265358979323846
 
 /* Fake generator bounds (docs/DESIGN.md's SUSPECT ranges give plenty of
@@ -110,14 +118,14 @@ struct source_cfg {
 
 static const struct source_cfg SOURCES[] = {
     {"dht", CS370_SOURCE_DHT, DHT_PERIOD_NS},     /* 0.5 Hz */
-    {"light", CS370_SOURCE_LIGHT, NS_PER_S / 2},  /* 2 Hz */
+    {"light", CS370_SOURCE_LIGHT, LIGHT_PERIOD_NS}, /* 2 Hz */
 };
 
 /* All sensord state. hub_fd is -1 when unset, so cleanup can close whatever
  * exists without tracking how far startup got. */
 struct sensord {
     const struct source_cfg *src;
-    int fake;                   /* 1: fake_sample(); 0: a real backend (dht_real_sample()) */
+    int fake;                   /* 1: fake_sample(); 0: a real backend (dht/light_real_sample()) */
     int hub_fd;                 /* connection to hub.sock (non-blocking), or -1 */
     struct cs370_backoff backoff;
     uint64_t next_connect_ns;   /* earliest next hub connect attempt (monotonic) */
@@ -136,6 +144,8 @@ struct sensord {
     int have_last_dht;          /* real DHT: 1 once last_temp_c/last_rh hold a reading */
     int16_t last_temp_c;        /* real DHT: previous sample, for the rate-of-change check */
     uint16_t last_rh;
+    int light_fd;               /* real light: open TSL2591 fd (light_i2c_init()), or -1 */
+    uint32_t light_not_ready_streak; /* real light: consecutive LIGHT_NOT_READY results */
     char hub_path[PATH_MAX];
 };
 
@@ -233,6 +243,17 @@ static const char *dht_iio_base(void)
     const char *env = getenv("CS370_DHT_IIO_BASE");
 
     return (env && *env) ? env : DHT_IIO_DEFAULT_BASE;
+}
+
+/* $CS370_LIGHT_I2C_BUS, or the kernel's real I2C device node. Unlike
+ * CS370_DHT_IIO_BASE, there is no fake-tree test use for this today (an
+ * I2C bus cannot be stood in for by a plain directory the way sysfs
+ * could be); it exists mainly for parity and in case the bus ever moves. */
+static const char *light_i2c_bus(void)
+{
+    const char *env = getenv("CS370_LIGHT_I2C_BUS");
+
+    return (env && *env) ? env : LIGHT_I2C_DEFAULT_BUS;
 }
 
 /* Parses env as a decimal in [1, max] into *out; unset, empty, zero,
@@ -424,6 +445,88 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
     cs370_record_seal(r);
 }
 
+/* If this many consecutive samples come back LIGHT_NOT_READY, force a
+ * reinit anyway: self-healing for a wedged chip or a lost ENABLE write,
+ * where AVALID would otherwise never set and light_decide() alone would
+ * report "not ready" forever (visibly, as MISSING, but never
+ * recovering). A real "not ready" clears on the very next sample
+ * (light_i2c.c's ~100 ms vs. this source's period), so this many in a
+ * row already means something is actually wrong, not just slow. */
+#define LIGHT_NOT_READY_MAX 5u
+
+/* Fills r with one real TSL2591 reading. If s->light_fd is down (never
+ * opened successfully, or closed after a previous failure), reinit is
+ * attempted first, right here before the read -- DESIGN.md's
+ * failure-mode table's "reinit device". light_decide() (light_i2c.c)
+ * turns the read into one of: a good reading (lux filled, SUSPECT if
+ * saturated -- the only SUSPECT rule issue #31 asks for, docs/DESIGN.md
+ * section 4); LIGHT_NOT_READY, logged as "light not ready yet" and not
+ * treated as an error (fd kept open: reiniting here would only restart
+ * the same conversion right before the next sample's read, repeating
+ * this forever -- a past bug); or LIGHT_ERROR, logged as
+ * `light err errno=<n>` (that table's fixed line) with which step
+ * failed, fd closed so the next sample retries init. Either failure is
+ * a MISSING record. LIGHT_NOT_READY_MAX consecutive LIGHT_NOT_READY
+ * results force a reinit anyway, in case AVALID genuinely never sets. */
+static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
+{
+    uint16_t c0 = 0, c1 = 0;
+    int rc, read_errno = 0;
+    float lux;
+    int saturated;
+
+    memset(r, 0, sizeof(*r));
+    r->mono_ns = mono;
+    r->seq = s->seq;
+    r->wall_s = wall;
+    r->source = CS370_SOURCE_LIGHT;
+
+    if (s->light_fd < 0) {
+        s->light_fd = light_i2c_init(light_i2c_bus());
+        if (s->light_fd < 0) {
+            int e = errno;
+
+            fprintf(stderr, "light err errno=%d (%s) step=init\n", e, strerror(e));
+            r->flags = CS370_FLAG_MISSING;
+            cs370_record_seal(r);
+            return;
+        }
+    }
+
+    rc = light_i2c_read_channels(s->light_fd, &c0, &c1);
+    if (rc != 0)
+        read_errno = errno;
+    switch (light_decide(rc, read_errno, c0, c1, &lux, &saturated)) {
+    case LIGHT_OK:
+        s->light_not_ready_streak = 0;
+        r->lux = lux;
+        if (saturated)
+            r->flags |= CS370_FLAG_SUSPECT;
+        break;
+    case LIGHT_NOT_READY:
+        r->flags = CS370_FLAG_MISSING;
+        s->light_not_ready_streak++;
+        if (s->light_not_ready_streak < LIGHT_NOT_READY_MAX) {
+            fprintf(stderr, "light not ready yet, retrying\n");
+        } else {
+            fprintf(stderr, "light not ready after n=%" PRIu32 ", reiniting anyway\n",
+                    s->light_not_ready_streak);
+            light_i2c_close(s->light_fd);
+            s->light_fd = -1;
+            s->light_not_ready_streak = 0;
+        }
+        break;
+    case LIGHT_ERROR:
+        r->flags = CS370_FLAG_MISSING;
+        s->light_not_ready_streak = 0;
+        fprintf(stderr, "light err errno=%d (%s) step=read\n", read_errno, strerror(read_errno));
+        light_i2c_close(s->light_fd);
+        s->light_fd = -1; /* next sample retries light_i2c_init() */
+        break;
+    }
+    cs370_record_seal(r);
+}
+
 /* ------------------------------------------------------------------------
  * 5. Status logging
  * ---------------------------------------------------------------------- */
@@ -551,8 +654,10 @@ static void take_sample(struct sensord *s, uint64_t now)
 
     if (s->fake)
         fake_sample(s, &r, now, wall_s());
-    else
+    else if (s->src->id == CS370_SOURCE_DHT)
         dht_real_sample(s, &r, now, wall_s());
+    else
+        light_real_sample(s, &r, now, wall_s());
     s->seq++;
 
     if (s->hub_fd < 0) {
@@ -628,6 +733,8 @@ static int sensord_run(struct sensord *s)
     fprintf(stderr, "sensord %s start hub=%s fake=%d\n", s->src->name, s->hub_path, s->fake);
     now = now_ns();
     s->next_sample_ns = now;
+    if (!s->fake && s->src->id == CS370_SOURCE_LIGHT)
+        s->next_sample_ns += LIGHT_INIT_SETTLE_NS; /* let the first real conversion finish */
     heartbeat(s, now);
     try_connect(s, now);
 
@@ -665,13 +772,17 @@ static int sensord_run(struct sensord *s)
  * ---------------------------------------------------------------------- */
 
 /* Puts s in its start state (hub_fd -1, backoff at its minimum, fake state
- * at a plausible mid-range) and resolves hub.sock's path. When fake is 0
- * (real dht), also runs dht_iio_find(): no matching device is a startup
- * failure (CLAUDE.md: a dead/missing sensor is reported, not papered
- * over), logged here with the exact line DESIGN.md's failure-mode table
- * gives for it. Returns 0, or -1 on any of the above (each case already
- * logged by the failing call). Opens no fds, so shutdown is safe after a
- * failure. */
+ * at a plausible mid-range) and resolves hub.sock's path. When fake is 0,
+ * also brings up that source's real backend: for dht, dht_iio_find() (no
+ * matching device is a startup failure, logged with the exact line
+ * DESIGN.md's failure-mode table gives for it); for light,
+ * light_i2c_init() (any failure -- wrong/missing device, bad ID register
+ * -- is logged as `light err errno=<n>`, that table's line for an I2C
+ * error, and is a startup failure the same way). Returns 0, or -1 on any
+ * of the above (each case already logged by the failing call). On a
+ * failure, no fd of s's own is left open: dht_iio_find() does not open
+ * one at all, and light_i2c_init() closes its own fd internally before
+ * returning -1. */
 static int sensord_init(struct sensord *s, const struct source_cfg *src, int fake)
 {
     char dir[PATH_MAX];
@@ -690,13 +801,19 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
     s->dht_miss_streak = 0;
     s->dht_miss_forget = dht_miss_forget_streak();
     s->have_last_dht = 0;
+    s->light_fd = -1;
+    s->light_not_ready_streak = 0;
     cs370_backoff_reset(&s->backoff);
 
     if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
         cs370_sock_path(s->hub_path, sizeof(s->hub_path), dir, CS370_HUB_SOCK) != 0)
         return -1;
 
-    if (!fake && dht_iio_find(s->dht_dir, sizeof(s->dht_dir), dht_iio_base()) != 0) {
+    if (fake)
+        return 0;
+
+    if (src->id == CS370_SOURCE_DHT &&
+        dht_iio_find(s->dht_dir, sizeof(s->dht_dir), dht_iio_base()) != 0) {
         int e = errno;
 
         /* Fixed prefix for DESIGN.md's failure-mode table; errno
@@ -704,6 +821,15 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
          * error isn't indistinguishable from a plain missing overlay. */
         fprintf(stderr, "sensord dht no iio device errno=%d (%s)\n", e, strerror(e));
         return -1;
+    }
+    if (src->id == CS370_SOURCE_LIGHT) {
+        s->light_fd = light_i2c_init(light_i2c_bus());
+        if (s->light_fd < 0) {
+            int e = errno;
+
+            fprintf(stderr, "light err errno=%d (%s) step=init\n", e, strerror(e));
+            return -1;
+        }
     }
     return 0;
 }
@@ -727,11 +853,13 @@ static int install_signals(void)
     return 0;
 }
 
-/* Releases everything: hub connection, signal pipe. Safe on a partly started
- * sensord because unset fds are -1. Logs the exit status last. */
+/* Releases everything: hub connection, the real light backend's I2C fd if
+ * one is open, signal pipe. Safe on a partly started sensord because
+ * unset fds are -1. Logs the exit status last. */
 static void sensord_shutdown(struct sensord *s, int status)
 {
     close_fd(&s->hub_fd, "hub");
+    close_fd(&s->light_fd, "light i2c");
     close_fd(&sig_pipe[0], "signal pipe");
     close_fd(&sig_pipe[1], "signal pipe");
     fprintf(stderr, "sensord %s exit status=%d sent=%" PRIu64 " dropped=%" PRIu64 "\n",
@@ -753,9 +881,9 @@ static const struct source_cfg *parse_args(int argc, char **argv)
 }
 
 /* parse args -> fake/real decision -> init -> signals -> serve -> shutdown;
- * cleanup runs on every path once s is initialized. Only dht has a real
- * backend (dht_iio.c); light's real path is not implemented yet, the same
- * shape as a missing dht11 overlay in the failure-mode table. */
+ * cleanup runs on every path once s is initialized. Both sources have a
+ * real backend now (dht_iio.c, light_i2c.c); sensord_init() brings up
+ * whichever one fake selects. */
 int main(int argc, char **argv)
 {
     struct sensord *s = &sensord;
@@ -766,10 +894,6 @@ int main(int argc, char **argv)
     if (!src)
         return 2;
     fake = use_fake();
-    if (!fake && src->id != CS370_SOURCE_DHT) {
-        fprintf(stderr, "sensord %s: hardware not implemented yet\n", src->name);
-        return 1;
-    }
     srand((unsigned)(time(NULL) ^ (long)getpid()));
 
     if (sensord_init(s, src, fake) != 0 || install_signals() != 0)
