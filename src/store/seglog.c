@@ -582,6 +582,9 @@ int seglog_retain(const char *dir, uint64_t now_wall_s, uint64_t max_age_s,
             rc = -1;
             continue;
         }
+        /* A negative st_mtime (before 1970) casts to a huge uint64_t, so
+         * the comparison below is false and age comes out 0 -- treated as
+         * not-yet-old, not wrapped into a bogus huge age. */
         age = (uint64_t)st.st_mtime < now_wall_s ? now_wall_s - (uint64_t)st.st_mtime : 0;
         if (age < max_age_s)
             continue;

@@ -189,13 +189,11 @@ static int data_dir(char *buf, size_t len)
     return make_dirs(buf);
 }
 
-/* Parses env as a decimal in [1, max] into *out; leaves *out at the
- * caller's default and logs a warning if env is unset, empty, zero,
- * malformed, or over max. A bad override never fails startup, the same
- * way a bad CS370_DATA_DIR value would (that one just gets used as a path
- * and fails later; this one is checked up front since it feeds
- * arithmetic, not a path) -- max keeps that arithmetic (an off_t cast, a
- * days-to-seconds multiply) from overflowing or going negative. */
+/* Parses env as a decimal in [1, max] into *out. Unset, empty, zero,
+ * malformed or over max: logs a warning and leaves *out at the default,
+ * same as a bad CS370_DATA_DIR override just failing later -- here max
+ * guards the arithmetic (an off_t cast, a days-to-seconds multiply) this
+ * value feeds, instead of a path. */
 static void env_override_u64(const char *env_name, uint64_t max, uint64_t *out)
 {
     const char *env = getenv(env_name);
@@ -226,16 +224,19 @@ static off_t segment_max_bytes(void)
     return (off_t)v;
 }
 
+#define SECONDS_PER_DAY (24ull * 3600ull)
+
 /* Delete segments older than this many days; CS370_RETENTION_DAYS
  * overrides the DESIGN.md default (14) so tests don't wait that long.
- * Capped so days * 86400 cannot wrap uint64_t: a wrapped value could come
- * out tiny, turning "keep 14 days" into "delete everything immediately". */
+ * Capped so days * SECONDS_PER_DAY cannot wrap uint64_t: a wrapped value
+ * could come out tiny, turning "keep 14 days" into "delete everything
+ * immediately". */
 static uint64_t retention_seconds(void)
 {
     uint64_t days = RETENTION_DAYS_DEFAULT;
 
-    env_override_u64("CS370_RETENTION_DAYS", UINT64_MAX / (24ull * 3600ull), &days);
-    return days * 24ull * 3600ull;
+    env_override_u64("CS370_RETENTION_DAYS", UINT64_MAX / SECONDS_PER_DAY, &days);
+    return days * SECONDS_PER_DAY;
 }
 
 /* Deletes segments older than s->retention_s, never the one currently
