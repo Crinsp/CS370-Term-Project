@@ -1,0 +1,20 @@
+# systemd --user unit (systemctl --user enable --now); no User= because
+# user units already run as the user who owns the --user instance. Each
+# person installs from their own clone, not a shared /srv/cs370 release
+# (never edit that one directly, see CLAUDE.md), and not necessarily at
+# the same path -- @CS370_REPO@ below is a placeholder, substituted at
+# install time (same convention as systemd/cs370-durability.service):
+#   sed "s|@CS370_REPO@|$(pwd)|" systemd/cs370-sensord-light.service \
+#     > ~/.config/systemd/user/cs370-sensord-light.service
+#   systemctl --user daemon-reload
+[Unit]
+Description=cs370 sensord light (TSL2591 via raw I2C, docs/DESIGN.md section 5)
+
+[Service]
+Type=simple
+ExecStart=@CS370_REPO@/build/sensord light
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

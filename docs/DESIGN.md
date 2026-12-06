@@ -142,6 +142,60 @@ DHT11 (2026-10-28): before the change `/boot/firmware/config.txt` had no `dht11`
 | Fault injection | `kill -9` each child, unplug each sensor 10 min, power cut mid-write | each row in section 3 produces its log line and recovers |
 | Durability | cut power at random during writes, repeat M times | zero corrupt records read back; loss window within 5 s |
 
+### Results (2026-12-06)
+
+Durability (issue #34), most representative run so far (see the
+corrupt-record count caveat below before calling this final):
+`docs/evidence/2026-12-06-durability-10cycle-randomized-run.csv`, via
+`scripts/durability_cycle.sh` (forces an unclean reboot through
+`/proc/sysrq-trigger` once per cycle, cut timing randomized 5-35 s per
+cycle so cuts land at random phases of the sensors' write cycle, as #34
+asks for rather than a fixed interval) and `scripts/durability_measure.py`
+(measures the loss window and corrupt-record count on the next boot).
+**10/10 cycles, loss window 0.000-4.905 s** — within the 5 s target in
+every cycle.
+
+Corrupt-record count caveat: this run's segments were scored with a
+version of `durability_measure.py` that filtered by a segment's *header*
+boot_id and skipped any segment whose header was unreadable (too short to
+decode at all) without counting it as corrupt -- exactly the shape a torn
+header write from this test's own power cut would take. That bug is fixed
+(segments are now attributed by filename, `seg-<boot_id>-<index>.cs370`,
+and a missing/bad header counts as corrupt on its own; see
+`tests/test_durability_measure.py`), but the fix came after this run, and
+the per-boot segment files it measured no longer exist to re-score (each
+boot's data directory is gone by the next cycle's write/rotation). The
+run's reported count was 0, but **that count is not verified against the
+one failure mode the bug could have hidden**; treat it as provisional
+until a fresh run with the fixed script reproduces 0 corrupt records.
+
+Note on what the count counts: it is a count of *findings*, not of
+corrupt segments -- a bad header with a nonzero trailing tail adds 2 (one
+for the unreadable header, one for the tail, since a bad header is never
+touched by the store's own recovery scan and so that tail can never be a
+benign in-progress-recovery race; see `durability_measure.py`'s
+`_scan()`). Intentional, not a double-count bug.
+
+Superseded/earlier evidence, kept rather than deleted, each not the
+most-representative number above for the reason given:
+
+- `2026-12-06-durability-5cycle-run.csv` — 5 cycles, fixed 20 s interval
+  (early validation run, same fixed-interval caveat as below). Loss window
+  2-5 s.
+- `2026-12-06-durability-10cycle-fixed-interval-run.csv` — 10 cycles, fixed
+  20 s interval. Loss window 1-3 s. A fixed 20 s is an exact multiple of
+  both sensors' write periods (0.5 s light, 2 s DHT, `src/sensord/main.c`),
+  so every cut landed at close to the same phase of the write cycle — not
+  the "at random" #34 asks for.
+- `2026-12-06-durability-10cycle-randomized-run-partial-cycle0-lost.csv` —
+  a 10-cycle attempt with the randomized cut timing above. Cycle 0's
+  result row was lost to a separate, since-fixed bug: `results.csv` was
+  extended with a plain `>>` append, raced by the same unclean power cut it
+  was measuring, which left the row as a block of NUL bytes.
+
+All of the above were also scored with the pre-fix `durability_measure.py`
+and carry the same corrupt-count caveat as the run above.
+
 ## 7. Ownership and AI-use plan
 
 Contributions so far: Gerritt set up the repo, the deploy and test scaffolding, the dummy/fake sensor code, and wired and configured the sensors on the Pi. Zoe drove the project design, including choosing the two-sensor idea, and wrote the README contributions.
