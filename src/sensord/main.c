@@ -89,6 +89,14 @@
 #define DHT_SUSPECT_TEMP_STEP_X10 50   /* 5 degC */
 #define DHT_SUSPECT_RH_STEP_X10  200   /* 20 %RH */
 
+/* After this many consecutive misses, forget the last-known reading
+ * rather than compare the next good one against it: a real change across
+ * a long outage would otherwise get flagged SUSPECT by the rate-of-change
+ * check for no reason, right when the data finally starts flowing again.
+ * Default matches DESIGN.md's 60 s DEAD threshold at the DHT period (2 s).
+ * CS370_DHT_MISS_FORGET overrides it for tests. */
+#define DHT_MISS_FORGET_DEFAULT 30u
+
 enum { SLOT_SIG, SLOT_HUB, POLL_MAX };
 
 /* One process samples exactly one source, at that source's design rate. */
@@ -122,6 +130,7 @@ struct sensord {
     double fake_rh;
     char dht_dir[PATH_MAX];     /* real DHT: the iio device dir dht_iio_find() found */
     uint32_t dht_miss_streak;   /* real DHT: consecutive failed reads */
+    uint32_t dht_miss_forget;   /* real DHT: streak length that forgets have_last_dht */
     int have_last_dht;          /* real DHT: 1 once last_temp_c/last_rh hold a reading */
     int16_t last_temp_c;        /* real DHT: previous sample, for the rate-of-change check */
     uint16_t last_rh;
@@ -222,6 +231,39 @@ static const char *dht_iio_base(void)
     const char *env = getenv("CS370_DHT_IIO_BASE");
 
     return (env && *env) ? env : DHT_IIO_DEFAULT_BASE;
+}
+
+/* Parses env as a decimal in [1, max] into *out; unset, empty, zero,
+ * malformed or over max logs a warning and leaves *out at the default
+ * (same pattern as store's CS370_SEGLOG_MAX_BYTES/CS370_RETENTION_DAYS
+ * overrides). */
+static void env_override_u32(const char *env_name, uint32_t max, uint32_t *out)
+{
+    const char *env = getenv(env_name);
+    unsigned long v;
+    char *end;
+
+    if (!env || !*env)
+        return;
+    errno = 0;
+    v = strtoul(env, &end, 10);
+    if (errno != 0 || *end != '\0' || v == 0 || v > max) {
+        fprintf(stderr, "sensord: %s=%s is not a number from 1 to %" PRIu32 ", using the default\n",
+                env_name, env, max);
+        return;
+    }
+    *out = (uint32_t)v;
+}
+
+/* How many consecutive DHT misses forget the last-known reading;
+ * CS370_DHT_MISS_FORGET overrides DHT_MISS_FORGET_DEFAULT so a test does
+ * not need to wait out a real ~60 s outage. */
+static uint32_t dht_miss_forget_streak(void)
+{
+    uint32_t v = DHT_MISS_FORGET_DEFAULT;
+
+    env_override_u32("CS370_DHT_MISS_FORGET", 100000u, &v);
+    return v;
 }
 
 /* ------------------------------------------------------------------------
@@ -330,10 +372,14 @@ static int dht_suspect(const struct sensord *s, int16_t temp_c, uint16_t rh)
  * never a zero reading standing in for "no reading") and is counted and
  * logged as a consecutive-miss streak, reset by the next good read; the
  * streak, not a flat per-call line, is what the dashboard and the log
- * both need (DESIGN.md's failure-mode table: `dht miss n=<consecutive>`).
- * A successful read updates the last-known values unconditionally (used
- * by dht_suspect()'s rate-of-change check on the next call), whether or
- * not this one was itself SUSPECT. */
+ * both need (DESIGN.md's failure-mode table: `dht miss n=<consecutive>`),
+ * with dht_iio_read()'s errno appended for field debugging. Past
+ * dht_miss_forget consecutive misses, have_last_dht is cleared: a real
+ * change across a long outage must not come back flagged SUSPECT just
+ * because it is compared against a reading from before the gap. A
+ * successful read updates the last-known values unconditionally (used by
+ * dht_suspect()'s rate-of-change check on the next call), whether or not
+ * this one was itself SUSPECT. */
 static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t mono, uint32_t wall)
 {
     int16_t temp_c;
@@ -346,9 +392,14 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
     r->source = CS370_SOURCE_DHT;
 
     if (dht_iio_read(s->dht_dir, &temp_c, &rh) != 0) {
+        int e = errno;
+
         r->flags = CS370_FLAG_MISSING;
         s->dht_miss_streak++;
-        fprintf(stderr, "dht miss n=%" PRIu32 "\n", s->dht_miss_streak);
+        fprintf(stderr, "dht miss n=%" PRIu32 " errno=%d (%s)\n", s->dht_miss_streak, e,
+                strerror(e));
+        if (s->dht_miss_streak >= s->dht_miss_forget)
+            s->have_last_dht = 0;
         cs370_record_seal(r);
         return;
     }
@@ -627,6 +678,7 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
     s->fake_rh = FAKE_RH_START_PCT;
     s->dht_dir[0] = '\0';
     s->dht_miss_streak = 0;
+    s->dht_miss_forget = dht_miss_forget_streak();
     s->have_last_dht = 0;
     cs370_backoff_reset(&s->backoff);
 

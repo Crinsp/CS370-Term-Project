@@ -477,6 +477,49 @@ static void test_real_not_implemented(void)
     finish_run_dir(before);
 }
 
+static void write_iio_file(const char *path, const char *content)
+{
+    FILE *f = fopen(path, "w");
+
+    CHECK(f != NULL);
+    if (f) {
+        fputs(content, f);
+        fclose(f);
+    }
+}
+
+/* Builds <iio_base>/iio:device0 as one fake dht11 IIO device directory
+ * with the given channel contents, as dht_iio_find()/dht_iio_read()
+ * expect, for a CS370_FAKE_SENSORS=0 + CS370_DHT_IIO_BASE test. */
+static void write_dht_device(const char *iio_base, const char *temp, const char *rh)
+{
+    char dev_dir[340], path[380];
+
+    snprintf(dev_dir, sizeof(dev_dir), "%s/iio:device0", iio_base);
+    if (mkdir(iio_base, 0700) != 0 || mkdir(dev_dir, 0700) != 0)
+        perror("mkdir fake iio tree");
+    snprintf(path, sizeof(path), "%s/name", dev_dir);
+    write_iio_file(path, "dht11@4\n");
+    snprintf(path, sizeof(path), "%s/in_temp_input", dev_dir);
+    write_iio_file(path, temp);
+    snprintf(path, sizeof(path), "%s/in_humidityrelative_input", dev_dir);
+    write_iio_file(path, rh);
+}
+
+/* Rewrites or removes one channel file of a device write_dht_device()
+ * already built, so a test can change or "unplug" a reading mid-run; NULL
+ * content unlinks the file instead of writing it. */
+static void set_dht_channel(const char *iio_base, const char *channel, const char *content)
+{
+    char path[380];
+
+    snprintf(path, sizeof(path), "%s/iio:device0/%s", iio_base, channel);
+    if (content)
+        write_iio_file(path, content);
+    else
+        CHECK(unlink(path) == 0);
+}
+
 /* CS370_FAKE_SENSORS=0 for dht with no matching iio device (CS370_DHT_IIO_BASE
  * points at an empty temp dir, standing in for a Pi with no dht11 overlay
  * loaded): sensord logs the exact failure-mode-table line and exits 1,
@@ -513,38 +556,15 @@ static void test_dht_real_no_device(void)
 static void test_dht_real_end_to_end(void)
 {
     int before = failures;
-    char iio_base[300], dev_dir[340], path[380];
+    char iio_base[300];
     int fds[2] = {-1, -1};
     struct cs370_record r;
     pid_t pid = -1;
-    FILE *f;
 
     use_run_dir("dht-real");
     snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
-    snprintf(dev_dir, sizeof(dev_dir), "%s/iio:device0", iio_base);
-    if (mkdir(iio_base, 0700) != 0 || mkdir(dev_dir, 0700) != 0)
-        perror("mkdir fake iio tree");
-    snprintf(path, sizeof(path), "%s/name", dev_dir);
-    f = fopen(path, "w");
-    CHECK(f != NULL);
-    if (f) {
-        fputs("dht11@4\n", f);
-        fclose(f);
-    }
-    snprintf(path, sizeof(path), "%s/in_temp_input", dev_dir);
-    f = fopen(path, "w");
-    CHECK(f != NULL);
-    if (f) {
-        fputs("19800\n", f); /* 19.8 degC: real Pi evidence, DESIGN.md section 5 */
-        fclose(f);
-    }
-    snprintf(path, sizeof(path), "%s/in_humidityrelative_input", dev_dir);
-    f = fopen(path, "w");
-    CHECK(f != NULL);
-    if (f) {
-        fputs("46000\n", f); /* 46 %RH */
-        fclose(f);
-    }
+    /* 19.8 degC/46 %RH: real Pi evidence, DESIGN.md section 5 */
+    write_dht_device(iio_base, "19800\n", "46000\n");
 
     fds[0] = cs370_listen(hub_sock);
     CHECK(fds[0] >= 0);
@@ -571,18 +591,24 @@ static void test_dht_real_end_to_end(void)
         CHECK(r.seq == 0);
     }
 
-    /* The sensor "unplugs": the temp channel file disappears. The next
-     * sample becomes MISSING, not a crash or a stuck daemon. */
-    snprintf(path, sizeof(path), "%s/in_temp_input", dev_dir);
-    CHECK(unlink(path) == 0);
-    rc = recv_timeout(fds[1], &r, 5000);
-    CHECK(rc == 1);
-    if (rc == 1) {
+    /* The sensor "unplugs": the temp channel file disappears. Some
+     * sample soon becomes MISSING, not a crash or a stuck daemon -- not
+     * necessarily the very next one: the unlink above can race a sample
+     * already in flight on a slow or loaded machine (ASan, a busy CI
+     * box), so poll a few periods instead of asserting on seq==1. */
+    set_dht_channel(iio_base, "in_temp_input", NULL);
+    int missing_seen = 0;
+    for (int i = 0; i < 5 && !missing_seen; i++) {
+        rc = recv_timeout(fds[1], &r, 5000);
+        if (rc != 1)
+            break;
         CHECK(cs370_record_valid(&r));
-        CHECK(r.flags & CS370_FLAG_MISSING);
-        CHECK(r.temp_c == 0 && r.rh == 0);
-        CHECK(r.seq == 1);
+        if (r.flags & CS370_FLAG_MISSING) {
+            CHECK(r.temp_c == 0 && r.rh == 0);
+            missing_seen = 1;
+        }
     }
+    CHECK(missing_seen);
     CHECK(log_has("dht miss n=1"));
     CHECK(stop_sensord(pid) == 0);
     pid = -1;
@@ -591,6 +617,241 @@ out:
     if (pid > 0)
         stop_sensord(pid);
     unsetenv("CS370_DHT_IIO_BASE");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    remove_tree(iio_base);
+    finish_run_dir(before);
+}
+
+/* A reading outside DESIGN.md section 4's absolute bounds (here, well
+ * above 50 degC) is SUSPECT from the very first sample -- no previous
+ * reading is needed for the absolute-value half of dht_suspect(). Still
+ * a valid, non-MISSING record: SUSPECT means "shown but flagged", not
+ * "discarded". */
+static void test_dht_suspect_absolute(void)
+{
+    int before = failures;
+    char iio_base[300];
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
+
+    use_run_dir("dht-suspect-abs");
+    snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
+    write_dht_device(iio_base, "60000\n", "46000\n"); /* 60 degC: above the 50 degC bound */
+
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_DHT_IIO_BASE", iio_base, 1);
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    if (recv_timeout(fds[1], &r, 5000) == 1) {
+        CHECK(cs370_record_valid(&r));
+        CHECK(!(r.flags & CS370_FLAG_MISSING));
+        CHECK(r.flags & CS370_FLAG_SUSPECT);
+        CHECK(r.temp_c == 600);
+    }
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
+    unsetenv("CS370_DHT_IIO_BASE");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    remove_tree(iio_base);
+    finish_run_dir(before);
+}
+
+/* A reading that is itself plausible but jumps more than DESIGN.md
+ * section 4's 5 degC step from the previous good sample is SUSPECT on
+ * the rate-of-change half of dht_suspect(), which only applies once a
+ * previous reading exists (have_last_dht). */
+static void test_dht_suspect_rate_of_change(void)
+{
+    int before = failures;
+    char iio_base[300];
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
+
+    use_run_dir("dht-suspect-roc");
+    snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
+    write_dht_device(iio_base, "20000\n", "46000\n"); /* baseline: 20.0 degC */
+
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_DHT_IIO_BASE", iio_base, 1);
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    if (recv_timeout(fds[1], &r, 5000) == 1) {
+        CHECK(!(r.flags & (CS370_FLAG_MISSING | CS370_FLAG_SUSPECT)));
+        CHECK(r.temp_c == 200);
+    }
+
+    /* 26.0 degC: a 6 degC jump from the 20.0 degC baseline, over the
+     * 5 degC step bound, while still well inside the absolute bounds. */
+    set_dht_channel(iio_base, "in_temp_input", "26000\n");
+    if (recv_timeout(fds[1], &r, 5000) == 1) {
+        CHECK(cs370_record_valid(&r));
+        CHECK(!(r.flags & CS370_FLAG_MISSING));
+        CHECK(r.flags & CS370_FLAG_SUSPECT);
+        CHECK(r.temp_c == 260);
+    }
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
+    unsetenv("CS370_DHT_IIO_BASE");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    remove_tree(iio_base);
+    finish_run_dir(before);
+}
+
+/* The miss streak that "dht miss n=<n>" logs resets on the next good
+ * read: two separate single-sample outages log "dht miss n=1" twice,
+ * never climbing to n=2, rather than accumulating across the good
+ * reading in between. */
+static void test_dht_miss_streak_resets(void)
+{
+    int before = failures;
+    char iio_base[300];
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
+
+    use_run_dir("dht-miss-reset");
+    snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
+    write_dht_device(iio_base, "19800\n", "46000\n");
+
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_DHT_IIO_BASE", iio_base, 1);
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    CHECK(recv_timeout(fds[1], &r, 5000) == 1); /* seq0: good baseline */
+
+    set_dht_channel(iio_base, "in_temp_input", NULL); /* miss #1 of streak A */
+    if (recv_timeout(fds[1], &r, 5000) == 1)
+        CHECK(r.flags & CS370_FLAG_MISSING);
+
+    set_dht_channel(iio_base, "in_temp_input", "20000\n"); /* good again */
+    if (recv_timeout(fds[1], &r, 5000) == 1)
+        CHECK(!(r.flags & CS370_FLAG_MISSING));
+
+    set_dht_channel(iio_base, "in_temp_input", NULL); /* miss #1 of streak B */
+    if (recv_timeout(fds[1], &r, 5000) == 1)
+        CHECK(r.flags & CS370_FLAG_MISSING);
+
+    CHECK(log_count("dht miss n=1") == 2);
+    CHECK(log_count("dht miss n=2") == 0);
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
+    unsetenv("CS370_DHT_IIO_BASE");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    remove_tree(iio_base);
+    finish_run_dir(before);
+}
+
+/* After enough consecutive misses to cross CS370_DHT_MISS_FORGET, the
+ * last-known reading is forgotten: a real change across the outage, big
+ * enough to have tripped the rate-of-change SUSPECT check against the
+ * old baseline, comes back plain instead -- the point of the review
+ * finding this covers (main.c's have_last_dht across a MISSING gap).
+ * The override keeps the outage at 2 misses instead of a real ~60 s one. */
+static void test_dht_forgets_baseline_after_outage(void)
+{
+    int before = failures;
+    char iio_base[300];
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
+
+    use_run_dir("dht-forget");
+    snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
+    write_dht_device(iio_base, "20000\n", "46000\n"); /* baseline: 20.0 degC */
+
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_DHT_IIO_BASE", iio_base, 1);
+    setenv("CS370_DHT_MISS_FORGET", "2", 1);
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    CHECK(recv_timeout(fds[1], &r, 5000) == 1); /* seq0: good baseline, 20.0 degC */
+
+    set_dht_channel(iio_base, "in_temp_input", NULL);
+    if (recv_timeout(fds[1], &r, 5000) == 1) /* miss #1 */
+        CHECK(r.flags & CS370_FLAG_MISSING);
+    if (recv_timeout(fds[1], &r, 5000) == 1) /* miss #2: hits CS370_DHT_MISS_FORGET */
+        CHECK(r.flags & CS370_FLAG_MISSING);
+
+    /* 30.0 degC: a 10 degC jump from the 20.0 degC baseline -- well over
+     * the 5 degC step bound, but have_last_dht was just cleared, so
+     * there is nothing to compare against. Still inside the absolute
+     * bounds, so it must come back plain, not SUSPECT. */
+    set_dht_channel(iio_base, "in_temp_input", "30000\n");
+    if (recv_timeout(fds[1], &r, 5000) == 1) {
+        CHECK(cs370_record_valid(&r));
+        CHECK(!(r.flags & (CS370_FLAG_MISSING | CS370_FLAG_SUSPECT)));
+        CHECK(r.temp_c == 300);
+    }
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
+    unsetenv("CS370_DHT_IIO_BASE");
+    unsetenv("CS370_DHT_MISS_FORGET");
     if (fds[1] >= 0)
         close(fds[1]);
     if (fds[0] >= 0)
@@ -654,6 +915,10 @@ int main(void)
     test_real_not_implemented();
     test_dht_real_no_device();
     test_dht_real_end_to_end();
+    test_dht_suspect_absolute();
+    test_dht_suspect_rate_of_change();
+    test_dht_miss_streak_resets();
+    test_dht_forgets_baseline_after_outage();
     test_drop_log_debounce();
 
     if (rmdir(base) != 0)

@@ -190,6 +190,67 @@ static void test_failed_reads(void)
     remove_tree(case_dir);
 }
 
+/* dht_iio_find()'s own path doesn't fit the caller's buffer: fails with
+ * ENAMETOOLONG rather than silently truncating. */
+static void test_find_path_too_long(void)
+{
+    char dir[4];
+
+    use_case("toolong");
+    make_device("iio:device0", "dht11@4\n", "19800\n", "46000\n");
+    CHECK(dht_iio_find(dir, sizeof(dir), case_dir) == -1 && errno == ENAMETOOLONG);
+    remove_tree(case_dir);
+}
+
+/* Values dht_iio_read() must reject even though they parse cleanly as
+ * integers: one outside int16_t's range (would silently wrap on cast
+ * otherwise), a negative humidity, and a number so large strtol() itself
+ * overflows. Each fails with errno set (ERANGE, per dht_iio.h), not left
+ * at some stale or zero value. */
+static void test_out_of_range_values(void)
+{
+    char dir[PATH_MAX];
+    int16_t temp_c;
+    uint16_t rh;
+
+    use_case("outofrange");
+
+    make_device("temp-too-big", "dht11@4\n", "4000000\n", "46000\n"); /* 40000 x10 > INT16_MAX */
+    snprintf(dir, sizeof(dir), "%s/temp-too-big", case_dir);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == ERANGE);
+
+    make_device("rh-negative", "dht11@4\n", "19800\n", "-1000\n");
+    snprintf(dir, sizeof(dir), "%s/rh-negative", case_dir);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == ERANGE);
+
+    make_device("strtol-overflow", "dht11@4\n", "99999999999999999999\n", "46000\n");
+    snprintf(dir, sizeof(dir), "%s/strtol-overflow", case_dir);
+    errno = 0;
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == -1 && errno == ERANGE);
+
+    remove_tree(case_dir);
+}
+
+/* parse_milli_to_tenths() tolerates trailing whitespace after the number
+ * (a quirk of the parser, not something the kernel is known to emit) --
+ * confirms it is accepted deliberately rather than by accident. */
+static void test_trailing_whitespace_accepted(void)
+{
+    char dir[PATH_MAX];
+    int16_t temp_c;
+    uint16_t rh;
+
+    use_case("whitespace");
+    make_device("dev", "dht11@4\n", "19800 \n", "46000\t\n");
+    snprintf(dir, sizeof(dir), "%s/dev", case_dir);
+    CHECK(dht_iio_read(dir, &temp_c, &rh) == 0);
+    CHECK(temp_c == 198);
+    CHECK(rh == 460);
+    remove_tree(case_dir);
+}
+
 int main(void)
 {
     if (!mkdtemp(base)) {
@@ -201,6 +262,9 @@ int main(void)
     test_missing_device();
     test_base_dir_missing();
     test_failed_reads();
+    test_find_path_too_long();
+    test_out_of_range_values();
+    test_trailing_whitespace_accepted();
 
     if (rmdir(base) != 0)
         perror("rmdir test dir");

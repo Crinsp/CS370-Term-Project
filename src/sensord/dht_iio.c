@@ -43,6 +43,10 @@ int dht_iio_find(char *dir, size_t len, const char *base_dir)
     if (!d)
         return -1; /* errno set by opendir(); base_dir itself is unusable */
 
+    /* readdir() returns NULL both at end-of-directory and on error,
+     * distinguished only by whether it left errno set; reset it first so
+     * a stale value from an earlier call cannot be mistaken for one. */
+    errno = 0;
     while ((e = readdir(d)) != NULL) {
         char name_path[PATH_MAX], name[128];
 
@@ -63,6 +67,10 @@ int dht_iio_find(char *dir, size_t len, const char *base_dir)
         closedir(d);
         return 0;
     }
+    if (errno != 0) {
+        closedir(d);
+        return -1; /* a mid-scan readdir() failure, not "no device" */
+    }
     closedir(d);
     errno = ENOENT;
     return -1;
@@ -82,12 +90,18 @@ static int parse_milli_to_tenths(const char *s, long *out)
 
     errno = 0;
     v = strtol(s, &end, 10);
-    if (end == s)
+    if (end == s) {
+        errno = EINVAL;
         return -1;
+    }
     while (*end == ' ' || *end == '\t')
         end++;
-    if (*end != '\0' || errno == ERANGE)
+    if (errno == ERANGE)
         return -1;
+    if (*end != '\0') {
+        errno = EINVAL;
+        return -1;
+    }
     *out = v / 100;
     return 0;
 }
@@ -97,19 +111,27 @@ int dht_iio_read(const char *dir, int16_t *temp_c_x10, uint16_t *rh_x10)
     char path[PATH_MAX], buf[64];
     long temp, rh;
 
-    if (snprintf(path, sizeof(path), "%s/in_temp_input", dir) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "%s/in_temp_input", dir) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
         return -1;
+    }
     if (read_small_file(path, buf, sizeof(buf)) != 0 || parse_milli_to_tenths(buf, &temp) != 0)
+        return -1; /* errno set by whichever call failed */
+    if (temp < INT16_MIN || temp > INT16_MAX) {
+        errno = ERANGE;
         return -1;
-    if (temp < INT16_MIN || temp > INT16_MAX)
-        return -1;
+    }
 
-    if (snprintf(path, sizeof(path), "%s/in_humidityrelative_input", dir) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "%s/in_humidityrelative_input", dir) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
         return -1;
+    }
     if (read_small_file(path, buf, sizeof(buf)) != 0 || parse_milli_to_tenths(buf, &rh) != 0)
         return -1;
-    if (rh < 0 || rh > UINT16_MAX)
+    if (rh < 0 || rh > UINT16_MAX) {
+        errno = ERANGE;
         return -1;
+    }
 
     *temp_c_x10 = (int16_t)temp;
     *rh_x10 = (uint16_t)rh;
