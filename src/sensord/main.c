@@ -697,7 +697,12 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
         return -1;
 
     if (!fake && dht_iio_find(s->dht_dir, sizeof(s->dht_dir), dht_iio_base()) != 0) {
-        fprintf(stderr, "sensord dht no iio device\n");
+        int e = errno;
+
+        /* Fixed prefix for DESIGN.md's failure-mode table; errno
+         * appended so a permissions problem or a mid-scan readdir()
+         * error isn't indistinguishable from a plain missing overlay. */
+        fprintf(stderr, "sensord dht no iio device errno=%d (%s)\n", e, strerror(e));
         return -1;
     }
     return 0;
