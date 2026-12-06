@@ -57,6 +57,17 @@
  * backoff. Longer than any crash-loop cycle we expect, shorter than the 60 s
  * heartbeat deadline. */
 #define STORE_HEALTHY_NS (10ull * 1000000000ull)
+/* How long the listener is left out of the pollset after accept() fails for
+ * lack of fds or memory (issue #43). The pending connection waits in the
+ * backlog meanwhile. */
+#define ACCEPT_PAUSE_NS  (1000ull * NS_PER_MS)
+/* Reject logging and misbehaving clients (issue #41): at most
+ * REJECT_LOG_BURST reject lines per REJECT_LOG_NS window, the rest counted
+ * and summed up in one line when the window ends; a client that sends
+ * REJECT_CLOSE_AFTER invalid messages in a row is disconnected. */
+#define REJECT_LOG_NS      (10ull * 1000000000ull)
+#define REJECT_LOG_BURST   8
+#define REJECT_CLOSE_AFTER 16
 
 /* Fixed pollfd slots; the store (when connected) and the clients follow. */
 enum { SLOT_SIG, SLOT_LISTEN, SLOT_FIRST_DYNAMIC };
@@ -78,6 +89,13 @@ struct hub {
     uint64_t last_drop_log_ns;   /* when the drop total was last logged */
     uint64_t logged_dropped;     /* the drop total that line reported */
     uint64_t rejected;           /* invalid records seen since start */
+    uint32_t bad_streak[MAX_CLIENTS]; /* consecutive rejects per client slot */
+    int last_source[MAX_CLIENTS]; /* source of the slot's last valid record, -1 = none */
+    uint64_t reject_window_ns;   /* start of the current reject log window */
+    uint32_t reject_lines;       /* reject lines printed in it; 0 = no window */
+    uint64_t reject_suppressed;  /* rejects in it not printed */
+    uint64_t accept_resume_ns;   /* listener left out of poll until then; 0 = polled */
+    int accept_paused;           /* accept() is failing for lack of resources */
     char hub_path[PATH_MAX];
     char store_path[PATH_MAX];
 };
@@ -171,6 +189,32 @@ static void log_drops(struct hub *h, uint64_t now, int force)
     fprintf(stderr, "hub store drop n=%" PRIu64 "\n", h->q.dropped);
     h->logged_dropped = h->q.dropped;
     h->last_drop_log_ns = now;
+}
+
+/* Ends the reject log window once REJECT_LOG_NS has passed since it opened,
+ * first printing how many reject lines it held back (if any). Called before
+ * each reject and from the poll loop's timers, so the summary appears on time
+ * even if the rejects stop. */
+static void end_reject_window(struct hub *h, uint64_t now)
+{
+    if (h->reject_lines == 0 || now - h->reject_window_ns < REJECT_LOG_NS)
+        return;
+    if (h->reject_suppressed)
+        fprintf(stderr, "hub reject suppressed n=%" PRIu64 " in last %llu s\n",
+                h->reject_suppressed, REJECT_LOG_NS / 1000000000ull);
+    h->reject_suppressed = 0;
+    h->reject_lines = 0;
+}
+
+/* Logs a pending drop total once DROP_LOG_NS has passed since the last drop
+ * line, so the final total of a burst shows up within 10 s instead of waiting
+ * for the store to return or for the next heartbeat (issue #44). Called from
+ * the poll loop's timers. */
+static void log_drops_due(struct hub *h, uint64_t now)
+{
+    if (h->q.dropped != h->logged_dropped &&
+        now - h->last_drop_log_ns >= DROP_LOG_NS)
+        log_drops(h, now, 0);
 }
 
 /* Prints the liveness line the supervisor and the tests look for (client
@@ -375,14 +419,68 @@ static const char *reject_reason(const struct cs370_record *r)
     return "invalid";
 }
 
+/* " sensor=dht" or " sensor=light" for a client whose last valid record came
+ * from that source, else "". Client log lines print the fd as fd=, which is
+ * reused after a sensord restart; the sensor tag says which sensor it is
+ * (issue #44). It comes from the last VALID record, because the source byte
+ * of a record that failed its CRC cannot be trusted. */
+static const char *sensor_tag(const struct hub *h, int slot)
+{
+    switch (h->last_source[slot]) {
+    case CS370_SOURCE_DHT:
+        return " sensor=dht";
+    case CS370_SOURCE_LIGHT:
+        return " sensor=light";
+    default:
+        return "";
+    }
+}
+
+/* Counts one invalid message from the client in h->clients[slot] and logs
+ * "hub reject ... reason=<why>", at most REJECT_LOG_BURST lines per
+ * REJECT_LOG_NS (the rest are counted for end_reject_window's summary), so a
+ * broken sensord cannot bury real events in the log. The client stays
+ * connected unless this is its REJECT_CLOSE_AFTER-th invalid message in a
+ * row; then it is closed with a log line (issue #41). claimed_source is the
+ * record's source byte when its CRC passed (so the byte is what the client
+ * really sent), else -1; it is logged as source=. */
+static void client_reject(struct hub *h, int slot, const char *why, int claimed_source,
+                          uint64_t now)
+{
+    int fd = h->clients[slot];
+    char claimed[24] = "";
+
+    if (claimed_source >= 0)
+        snprintf(claimed, sizeof(claimed), " source=%d", claimed_source);
+
+    h->rejected++;
+    end_reject_window(h, now);
+    if (h->reject_lines == 0)
+        h->reject_window_ns = now;
+    if (h->reject_lines < REJECT_LOG_BURST) {
+        h->reject_lines++;
+        fprintf(stderr, "hub reject fd=%d%s reason=%s%s\n", fd, sensor_tag(h, slot), why,
+                claimed);
+    } else {
+        h->reject_suppressed++;
+    }
+    if (++h->bad_streak[slot] >= REJECT_CLOSE_AFTER) {
+        fprintf(stderr, "hub client fd=%d%s closing after %d consecutive rejects\n", fd,
+                sensor_tag(h, slot), REJECT_CLOSE_AFTER);
+        close_fd(&h->clients[slot], "client");
+        h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
+    }
+}
+
 /* Reads one message from the client in h->clients[slot] (poll said it is
  * readable) and handles the outcome:
  *   a valid record   -> queued, then flushed to the store if it is up; a
- *                       queue overflow (oldest dropped) is logged via log_drops
- *   an invalid one   -> counted in h->rejected and logged with its reason
- *                       (crc, source, invalid); the client stays connected
- *   wrong size       -> counted and logged as reason=size (EMSGSIZE); the
- *                       client stays connected
+ *                       queue overflow (oldest dropped) is logged via log_drops.
+ *                       Resets the client's run of rejects.
+ *   an invalid one   -> client_reject() with its reason (crc, source,
+ *                       invalid): counted, logged (rate-limited), and the
+ *                       client is closed after REJECT_CLOSE_AFTER in a row
+ *   wrong size       -> the same, as reason=size (EMSGSIZE)
  *   recv == 0        -> the client closed; its slot is freed
  *   EINTR, EAGAIN,
  *   EWOULDBLOCK      -> nothing to read after all; ignored. The client fd is
@@ -398,33 +496,46 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
 
     if (n == 1) {
         if (!cs370_record_valid(&r)) {
-            h->rejected++;
-            fprintf(stderr, "hub reject src=%d reason=%s\n", fd, reject_reason(&r));
+            const char *why = reject_reason(&r);
+            client_reject(h, slot, why, strcmp(why, "crc") ? r.source : -1, now);
             return;
         }
+        h->bad_streak[slot] = 0;
+        h->last_source[slot] = r.source;
         if (hub_queue_push(&h->q, &r))
             log_drops(h, now, 0);
         flush(h, now);
         return;
     }
     if (n == 0) {
-        fprintf(stderr, "hub client src=%d closed\n", fd);
+        fprintf(stderr, "hub client fd=%d%s closed\n", fd, sensor_tag(h, slot));
         close_fd(&h->clients[slot], "client");
+        h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
         return;
     }
     if (errno == EMSGSIZE) {
-        h->rejected++;
-        fprintf(stderr, "hub reject src=%d reason=size\n", fd);
+        client_reject(h, slot, "size", -1, now);
         return;
     }
     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
         return;
-    fprintf(stderr, "hub client src=%d recv: %s, closing\n", fd, strerror(errno));
+    fprintf(stderr, "hub client fd=%d%s recv: %s, closing\n", fd, sensor_tag(h, slot),
+            strerror(errno));
     close_fd(&h->clients[slot], "client");
+    h->accept_resume_ns = 0; /* an fd is free: a paused accept may retry */
 }
 
 /* Accepts one pending connection on the listener and gives it a free slot.
- *   accept failure   -> nothing to do (cs370_accept logged it unless it was
+ *   EMFILE, ENFILE,
+ *   ENOBUFS, ENOMEM  -> out of fds or memory. The connection stays in the
+ *                       backlog and the listener stays POLLIN-ready, so
+ *                       polling it again would spin the loop (issue #43).
+ *                       Instead it is left out of the pollset for
+ *                       ACCEPT_PAUSE_NS, or until a client closes and frees
+ *                       an fd. "paused" and "resumed" are logged once each
+ *                       per episode (cs370_accept still logs each failed try,
+ *                       so at most one line per pause).
+ *   other failure    -> nothing to do (cs370_accept logged it unless it was
  *                       EAGAIN/EINTR)
  *   no free slot     -> the connection is refused (closed) with a log line;
  *                       the first MAX_CLIENTS keep working
@@ -433,12 +544,25 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
  * The accepted fd must be made non-blocking here: accept4() does not copy
  * O_NONBLOCK from the listener, and a blocking client fd would let one
  * spurious POLLIN freeze the whole single-threaded loop (issue #40). */
-static void handle_accept(struct hub *h)
+static void handle_accept(struct hub *h, uint64_t now)
 {
     int fd = cs370_accept(h->lfd);
 
-    if (fd < 0)
+    if (fd < 0) {
+        int e = errno;
+        if (e == EMFILE || e == ENFILE || e == ENOBUFS || e == ENOMEM) {
+            if (!h->accept_paused)
+                fprintf(stderr, "hub accept paused: %s, retry in %llu ms\n", strerror(e),
+                        (unsigned long long)(ACCEPT_PAUSE_NS / NS_PER_MS));
+            h->accept_paused = 1;
+            h->accept_resume_ns = now + ACCEPT_PAUSE_NS;
+        }
         return; /* logged by cs370_accept unless EAGAIN/EINTR */
+    }
+    if (h->accept_paused) {
+        fprintf(stderr, "hub accept resumed\n");
+        h->accept_paused = 0;
+    }
     if (set_nonblock(fd) != 0) {
         close_fd(&fd, "client");
         return;
@@ -446,11 +570,13 @@ static void handle_accept(struct hub *h)
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (h->clients[i] < 0) {
             h->clients[i] = fd;
-            fprintf(stderr, "hub client src=%d connected\n", fd);
+            h->bad_streak[i] = 0;
+            h->last_source[i] = -1;
+            fprintf(stderr, "hub client fd=%d connected\n", fd);
             return;
         }
     }
-    fprintf(stderr, "hub client limit %d reached, refusing src=%d\n", MAX_CLIENTS, fd);
+    fprintf(stderr, "hub client limit %d reached, refusing fd=%d\n", MAX_CLIENTS, fd);
     close_fd(&fd, "client");
 }
 
@@ -458,7 +584,8 @@ static void handle_accept(struct hub *h)
  * 7. Poll loop
  * ---------------------------------------------------------------------- */
 
-/* Fills ps for the next poll(): signal pipe and listener (always, POLLIN),
+/* Fills ps for the next poll(): signal pipe and listener (always, POLLIN;
+ * the listener's fd is -1, which poll() skips, while accept is paused),
  * the store if connected (POLLIN to notice it closing, plus POLLOUT only
  * while records are queued, so an idle writable socket does not spin the
  * loop), then each connected client (POLLIN). Records which pfd index is the
@@ -468,7 +595,10 @@ static void build_pollset(const struct hub *h, struct pollset *ps)
     int n = SLOT_FIRST_DYNAMIC;
 
     ps->pfd[SLOT_SIG] = (struct pollfd){.fd = sig_pipe[0], .events = POLLIN};
-    ps->pfd[SLOT_LISTEN] = (struct pollfd){.fd = h->lfd, .events = POLLIN};
+    ps->pfd[SLOT_LISTEN] = (struct pollfd){
+        .fd = h->accept_resume_ns ? -1 : h->lfd,
+        .events = POLLIN,
+    };
     ps->store_idx = -1;
     if (h->store_fd >= 0) {
         ps->store_idx = n;
@@ -488,14 +618,22 @@ static void build_pollset(const struct hub *h, struct pollset *ps)
 }
 
 /* How long poll() may sleep, in ms (rounded up so a timer is never early):
- * until the next heartbeat, or until the next store connect attempt if the
- * store is down and that comes first. 0 if a timer is already due. */
+ * until the next heartbeat, the next store connect attempt if the store is
+ * down, the end of an accept pause, the end of a reject log window with
+ * lines held back, or the end of the drop-log interval while a drop total is
+ * unlogged, whichever comes first. 0 if a timer is already due. */
 static int poll_timeout_ms(const struct hub *h, uint64_t now)
 {
     uint64_t next = h->next_heartbeat_ns;
 
     if (h->store_fd < 0 && h->next_connect_ns < next)
         next = h->next_connect_ns;
+    if (h->accept_resume_ns && h->accept_resume_ns < next)
+        next = h->accept_resume_ns;
+    if (h->reject_suppressed && h->reject_window_ns + REJECT_LOG_NS < next)
+        next = h->reject_window_ns + REJECT_LOG_NS;
+    if (h->q.dropped != h->logged_dropped && h->last_drop_log_ns + DROP_LOG_NS < next)
+        next = h->last_drop_log_ns + DROP_LOG_NS;
     if (next <= now)
         return 0;
     uint64_t ms = (next - now + NS_PER_MS - 1) / NS_PER_MS;
@@ -549,15 +687,20 @@ static int hub_run(struct hub *h)
             handle_store(h, ps.pfd[ps.store_idx].revents, now);
         for (int k = ps.first_client; k < ps.nfds; k++) {
             if (ps.pfd[k].revents & POLLNVAL) {
-                fprintf(stderr, "hub client fd=%d invalid (POLLNVAL), dropping\n",
-                        ps.pfd[k].fd);
+                fprintf(stderr, "hub client fd=%d%s invalid (POLLNVAL), dropping\n",
+                        ps.pfd[k].fd, sensor_tag(h, ps.slot_at[k]));
                 h->clients[ps.slot_at[k]] = -1; /* not open: nothing to close */
+                h->accept_resume_ns = 0;
             } else if (ps.pfd[k].revents) {
                 handle_client(h, ps.slot_at[k], now);
             }
         }
         if (ps.pfd[SLOT_LISTEN].revents & POLLIN)
-            handle_accept(h);
+            handle_accept(h, now);
+        if (h->accept_resume_ns && now >= h->accept_resume_ns)
+            h->accept_resume_ns = 0; /* poll the listener again */
+        end_reject_window(h, now);
+        log_drops_due(h, now);
         if (h->store_fd < 0 && now >= h->next_connect_ns)
             store_try_connect(h, now);
         if (now >= h->next_heartbeat_ns)
