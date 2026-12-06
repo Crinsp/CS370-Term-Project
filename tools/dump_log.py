@@ -1,0 +1,281 @@
+"""Read the store's segment log back (docs/DESIGN.md section 4): decode
+32-byte records (src/common/record.h) and 32-byte segment headers
+(src/store/seglog.h), verify every CRC, and report bad records and bad
+headers instead of hiding them.
+
+The decoding functions here (decode_record, read_segment, list_segments)
+are meant to be imported directly by other Python code (the dashboard,
+the evaluation harness, the end-to-end test), not just driven from the
+CLI below.
+
+    python -m tools.dump_log [--dir PATH] [--since TS] [--source dht|light]
+
+--dir defaults to $CS370_DATA_DIR, or ~/.local/share/cs370/data, matching
+the store (src/store/main.c). --since takes a unix timestamp or an
+ISO-8601 datetime and filters on the record's wall_s (advisory: the clock
+can jump, same as the store's own doc comments say).
+"""
+import argparse
+import os
+import re
+import struct
+import sys
+import zlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+RECORD_SIZE = 32
+HEADER_SIZE = 32
+MAGIC = b"CS370SEG"
+
+# Little-endian, no padding: matches the C structs' field order exactly
+# (src/common/record.h, src/store/seglog.h both choose field order so
+# there is no compiler padding to account for).
+_RECORD_FMT = "<QIIfHhBB2sI"  # mono_ns seq wall_s lux rh temp_c source flags reserved crc32
+_HEADER_FMT = "<8sQQII"  # magic boot_id boot_wall_s version crc32
+
+SOURCE_NAMES = {0: "dht", 1: "light"}
+NAME_TO_SOURCE = {name: source for source, name in SOURCE_NAMES.items()}
+
+FLAG_FAKE = 1 << 0
+FLAG_SUSPECT = 1 << 1
+FLAG_MISSING = 1 << 2
+
+_SEG_RE = re.compile(r"^seg-(\d+)-(\d+)\.cs370$")
+
+
+@dataclass
+class SegmentHeader:
+    boot_id: int
+    boot_wall_s: int
+    version: int
+    magic_ok: bool
+    crc_ok: bool
+
+    @property
+    def ok(self) -> bool:
+        return self.magic_ok and self.crc_ok
+
+
+@dataclass
+class Record:
+    """A decoded 32-byte record. crc_ok False means every other field here
+    is meaningless -- the bytes are corrupt, not just unlucky -- so
+    callers must check crc_ok before trusting seq, source or any value."""
+
+    offset: int
+    crc_ok: bool
+    seq: int = 0
+    source: int = 0
+    wall_s: int = 0
+    mono_ns: int = 0
+    temp_c: float | None = None  # degC, DHT only, None if not applicable or MISSING
+    rh: float | None = None  # %RH, DHT only
+    lux: float | None = None  # LIGHT only
+    is_fake: bool = False
+    is_suspect: bool = False
+    is_missing: bool = False
+
+    @property
+    def source_name(self) -> str:
+        return SOURCE_NAMES.get(self.source, f"unknown({self.source})")
+
+    def labels(self) -> str:
+        """FAKE/SUSPECT/MISSING, space-separated, fixed order, empty if
+        none apply. CLAUDE.md: fake data is labeled everywhere it
+        appears, so this is never left off a line where it's set."""
+        tags = []
+        if self.is_fake:
+            tags.append("FAKE")
+        if self.is_suspect:
+            tags.append("SUSPECT")
+        if self.is_missing:
+            tags.append("MISSING")
+        return " ".join(tags)
+
+
+@dataclass
+class Segment:
+    name: str
+    header: SegmentHeader | None  # None if the file is too short to hold one
+    records: list[Record]
+    trailing_bytes: int  # bytes left after the last whole record; 0 normally
+
+
+def decode_header(data: bytes) -> SegmentHeader:
+    if len(data) != HEADER_SIZE:
+        raise ValueError(f"header must be exactly {HEADER_SIZE} bytes, got {len(data)}")
+    magic, boot_id, boot_wall_s, version, crc = struct.unpack(_HEADER_FMT, data)
+    return SegmentHeader(
+        boot_id=boot_id,
+        boot_wall_s=boot_wall_s,
+        version=version,
+        magic_ok=magic == MAGIC,
+        crc_ok=zlib.crc32(data[: HEADER_SIZE - 4]) == crc,
+    )
+
+
+def decode_record(data: bytes, offset: int = 0) -> Record:
+    """Decodes one 32-byte record. Always returns a Record, even for a bad
+    CRC (see the Record docstring): the caller decides how to report it."""
+    if len(data) != RECORD_SIZE:
+        raise ValueError(f"record must be exactly {RECORD_SIZE} bytes, got {len(data)}")
+    mono_ns, seq, wall_s, lux, rh, temp_c, source, flags, _reserved, crc = struct.unpack(
+        _RECORD_FMT, data
+    )
+    if zlib.crc32(data[: RECORD_SIZE - 4]) != crc:
+        return Record(offset=offset, crc_ok=False)
+
+    is_missing = bool(flags & FLAG_MISSING)
+    has_th = source == NAME_TO_SOURCE["dht"] and not is_missing
+    has_lux = source == NAME_TO_SOURCE["light"] and not is_missing
+    return Record(
+        offset=offset,
+        crc_ok=True,
+        seq=seq,
+        source=source,
+        wall_s=wall_s,
+        mono_ns=mono_ns,
+        temp_c=temp_c / 10.0 if has_th else None,
+        rh=rh / 10.0 if has_th else None,
+        lux=lux if has_lux else None,
+        is_fake=bool(flags & FLAG_FAKE),
+        is_suspect=bool(flags & FLAG_SUSPECT),
+        is_missing=is_missing,
+    )
+
+
+def read_segment(path) -> Segment:
+    """Decodes one segment file in full. A header too short or failing its
+    own magic/CRC check is reported via SegmentHeader.ok, not raised: the
+    file is still worth reporting on, not an exception to catch."""
+    data = Path(path).read_bytes()
+    name = os.path.basename(path)
+    if len(data) < HEADER_SIZE:
+        return Segment(name=name, header=None, records=[], trailing_bytes=len(data))
+
+    header = decode_header(data[:HEADER_SIZE])
+    body = data[HEADER_SIZE:]
+    n_whole = len(body) // RECORD_SIZE
+    records = [
+        decode_record(
+            body[i * RECORD_SIZE : (i + 1) * RECORD_SIZE], offset=HEADER_SIZE + i * RECORD_SIZE
+        )
+        for i in range(n_whole)
+    ]
+    trailing = len(body) - n_whole * RECORD_SIZE
+    return Segment(name=name, header=header, records=records, trailing_bytes=trailing)
+
+
+def list_segments(data_dir) -> list[str]:
+    """Every seg-<boot_id>-<index>.cs370 in data_dir, oldest first: sorted
+    numerically by (boot_id, index), not lexicographically (seg-1-10 must
+    sort after seg-1-2, not before it)."""
+    found = []
+    for name in os.listdir(data_dir):
+        m = _SEG_RE.match(name)
+        if m:
+            found.append((int(m.group(1)), int(m.group(2)), name))
+    found.sort()
+    return [name for _, _, name in found]
+
+
+def default_data_dir() -> str:
+    """$CS370_DATA_DIR, or ~/.local/share/cs370/data; matches
+    src/store/main.c's data_dir() exactly, so this tool points at the real
+    store's output with no flags needed."""
+    env = os.environ.get("CS370_DATA_DIR")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "cs370", "data")
+
+
+def _format_wall(wall_s: int) -> str:
+    return datetime.fromtimestamp(wall_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _format_record(seg_name: str, r: Record) -> str:
+    if not r.crc_ok:
+        return f"{seg_name}  offset={r.offset}  BAD CRC"
+
+    parts = [seg_name, f"wall={_format_wall(r.wall_s)}", f"seq={r.seq}", r.source_name]
+    if r.is_missing:
+        parts.append("MISSING")
+    elif r.source_name == "dht":
+        parts.append(f"temp={r.temp_c:.1f}C")
+        parts.append(f"rh={r.rh:.1f}%")
+    elif r.source_name == "light":
+        parts.append(f"lux={r.lux:.1f}")
+    labels = r.labels()
+    # MISSING is already in parts above; avoid printing it twice.
+    extra = " ".join(t for t in labels.split() if t != "MISSING")
+    if extra:
+        parts.append(extra)
+    return "  ".join(parts)
+
+
+def _parse_since(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a unix timestamp or ISO-8601 datetime: {value!r}"
+        ) from None
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="python -m tools.dump_log")
+    parser.add_argument("--dir", default=None, help="data dir (default: $CS370_DATA_DIR)")
+    parser.add_argument("--since", type=_parse_since, default=None, help="unix ts or ISO-8601")
+    parser.add_argument("--source", choices=sorted(NAME_TO_SOURCE), default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    data_dir = args.dir or default_data_dir()
+    if not os.path.isdir(data_dir):
+        print(f"dump_log: no such directory: {data_dir}", file=sys.stderr)
+        return 1
+
+    want_source = NAME_TO_SOURCE[args.source] if args.source else None
+    for seg_name in list_segments(data_dir):
+        seg = read_segment(os.path.join(data_dir, seg_name))
+        if seg.header is None:
+            print(
+                f"{seg_name}: {seg.trailing_bytes} bytes, too short for a header, "
+                f"skipping file",
+                file=sys.stderr,
+            )
+            continue
+        if not seg.header.ok:
+            print(f"{seg_name}: bad header (magic/CRC), skipping file", file=sys.stderr)
+            continue
+        for r in seg.records:
+            if r.crc_ok:
+                if want_source is not None and r.source != want_source:
+                    continue
+                if args.since is not None and r.wall_s < args.since:
+                    continue
+            # A bad-CRC record is reported unconditionally: its source and
+            # wall_s can't be trusted, so filtering on them would hide it.
+            print(_format_record(seg_name, r))
+        if seg.trailing_bytes:
+            print(
+                f"{seg_name}: {seg.trailing_bytes} trailing bytes after the last "
+                f"whole record (torn write?)",
+                file=sys.stderr,
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
