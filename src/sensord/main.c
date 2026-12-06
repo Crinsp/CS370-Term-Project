@@ -18,8 +18,12 @@
  * doubling to 8 s.
  *
  * Structure: one thread, one poll() loop, the same shape as hub/store: the
- * signal self-pipe, then the hub connection when one is up. Every fd is
- * non-blocking, so a hub that accepts and stalls cannot block sampling.
+ * signal self-pipe, then the hub connection when one is up. Once connected,
+ * every fd is non-blocking, so a hub that accepts and then stalls cannot
+ * block sampling. connect() itself is still a blocking call (ipc.c has no
+ * non-blocking connect), so a hub whose accept backlog is full could stall
+ * it briefly; fixing that is ipc.c's call, shared with hub and store, and
+ * out of this change's scope.
  *
  * Signals: SIGTERM/SIGINT stop it; SIGUSR1 prints a heartbeat line now.
  * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock failure
@@ -68,6 +72,11 @@
 #define FAKE_RH_STEP_PCT     1.0
 #define FAKE_LUX_MAX       400.0
 #define FAKE_LUX_NOISE_MAX   5.0
+#define FAKE_TEMP_START_C   24.0
+#define FAKE_RH_START_PCT   50.0
+
+/* record.h stores temp_c/rh as degC/%RH x10. */
+#define RECORD_TENTHS 10.0
 
 enum { SLOT_SIG, SLOT_HUB, POLL_MAX };
 
@@ -167,7 +176,10 @@ static int on_pi(void)
     if (!f)
         return 0;
     n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
+    if (n == 0 && ferror(f))
+        fprintf(stderr, "sensord: read /proc/device-tree/model: %s\n", strerror(errno));
+    if (fclose(f) != 0)
+        fprintf(stderr, "sensord: close /proc/device-tree/model: %s\n", strerror(errno));
     buf[n] = '\0';
     return strstr(buf, "Raspberry Pi") != NULL;
 }
@@ -256,8 +268,8 @@ static void fake_sample(struct sensord *s, struct cs370_record *r, uint64_t mono
     if (s->src->id == CS370_SOURCE_DHT) {
         s->fake_temp_c = drift(s->fake_temp_c, FAKE_TEMP_STEP_C, FAKE_TEMP_LO_C, FAKE_TEMP_HI_C);
         s->fake_rh = drift(s->fake_rh, FAKE_RH_STEP_PCT, FAKE_RH_LO_PCT, FAKE_RH_HI_PCT);
-        r->temp_c = (int16_t)lround(s->fake_temp_c * 10.0);
-        r->rh = (uint16_t)lround(s->fake_rh * 10.0);
+        r->temp_c = (int16_t)lround(s->fake_temp_c * RECORD_TENTHS);
+        r->rh = (uint16_t)lround(s->fake_rh * RECORD_TENTHS);
     } else {
         r->lux = (float)fake_lux(wall);
     }
@@ -516,8 +528,8 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src)
     s->dropped = 0;
     s->logged_dropped = 0;
     s->last_drop_log_ns = 0;
-    s->fake_temp_c = 24.0;
-    s->fake_rh = 50.0;
+    s->fake_temp_c = FAKE_TEMP_START_C;
+    s->fake_rh = FAKE_RH_START_PCT;
     cs370_backoff_reset(&s->backoff);
 
     if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
