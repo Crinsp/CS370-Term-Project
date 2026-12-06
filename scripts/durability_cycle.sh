@@ -8,12 +8,17 @@
 #
 # Three independent stop conditions, checked before anything else can
 # trigger another reboot, so a bug in any one of them can only ever
-# produce an extra harmless no-op boot -- never an extra reboot:
+# produce an extra reboot on the next boot instead of running forever --
+# never an unbounded run:
 #   1. a DONE sentinel file
 #   2. the cycle counter (durable: temp file, fsync, rename)
 #   3. a boot-attempt cap, independent of the counter
-# Any unexpected error aborts via `set -e` before the reboot line at the
-# bottom, so a bug here fails safe.
+# Any unexpected error aborts via `set -e` before cut_now(), so a bug
+# here fails safe -- but still *reboots* (see cut_now() and the bounded
+# boot_id wait below): a boot that can't produce a usable measurement
+# still counts toward boot_attempt and still cuts power, so the run
+# keeps moving forward every boot rather than silently stalling until a
+# human notices and reboots it by hand.
 #
 # State lives under $STATE_DIR, not in the repo: state (both counters and
 # any pending measurement), results.csv (one row per finished cycle),
@@ -63,6 +68,13 @@ MAX_BOOT_ATTEMPTS="${CS370_DURABILITY_MAX_BOOT_ATTEMPTS:-40}"
 RUN_SECONDS_MIN="${CS370_DURABILITY_RUN_SECONDS_MIN:-5}"
 RUN_SECONDS_MAX="${CS370_DURABILITY_RUN_SECONDS_MAX:-35}"
 SETTLE_SECONDS="${CS370_DURABILITY_SETTLE_SECONDS:-5}"  # let the store's recovery scan finish after boot
+# How long this boot waits for a fresh $DATA_DIR/boot_id before giving up
+# on measuring it and cutting power anyway (see the wait loop below): a
+# bounded 6*5=30s beyond the already-random RUN_SECONDS wait, not an
+# unbounded one -- a boot where the store never starts must still end in
+# a reboot, or the run stalls here until a human notices (#34 review).
+BOOT_ID_WAIT_RETRIES="${CS370_DURABILITY_BOOT_ID_WAIT_RETRIES:-6}"
+BOOT_ID_WAIT_DELAY_S="${CS370_DURABILITY_BOOT_ID_WAIT_DELAY_S:-5}"
 # Written right before the real sysrq-trigger write, as a failsafe for the
 # (never yet observed) case it doesn't actually reboot -- see the bottom of
 # this script. Only overridden by tests, which point SYSRQ_TRIGGER at a
@@ -168,6 +180,41 @@ pending_cut_mono_ns=$pending_cut_mono_ns
 pending_boot_id=$pending_boot_id
 pending_run_seconds=$pending_run_seconds
 "
+}
+
+# Cuts power now, for whatever reason the caller's $1 describes (used only
+# in the log line). Two call sites need this: the normal measured cut
+# below, and the give-up branch of the bounded boot_id wait further down
+# -- that branch has no boot_id worth logging, but must still reboot
+# rather than exit, or the run stalls on this boot until a human notices
+# and reboots it by hand (#34 review: the old single-check version of
+# that wait just exited 0 with nothing left to trigger another boot).
+cut_now() {
+    # Preflight: distinguish "sysrq is disabled system-wide" from whatever
+    # generic I/O error the trigger write below would otherwise produce (a
+    # plain `echo b > path` failure under `set -e` prints only bash's own
+    # "path: Permission denied"-style message, with no hint of *why*).
+    # Any pending state is already saved by the caller either way, so
+    # this is bounded-safe via MAX_BOOT_ATTEMPTS same as any other
+    # failure here -- just more diagnosable than a bare I/O error.
+    local sysrq_value
+    sysrq_value="$(cat "$SYSRQ_CONTROL" 2>/dev/null || echo "unreadable")"
+    if [ "$sysrq_value" = "0" ]; then
+        echo "cs370-durability: $SYSRQ_CONTROL reads 0 (sysrq fully disabled) -- cannot cut power via $SYSRQ_TRIGGER this boot" >&2
+        exit 1
+    fi
+
+    echo "cs370-durability: cutting now ($1)"
+    echo b > "$SYSRQ_TRIGGER"
+    # Should not return -- sysrq-b reboots immediately. If it somehow
+    # didn't, fail loudly rather than silently leaving pending state set
+    # with nothing having actually happened. (Tests point SYSRQ_TRIGGER
+    # at a plain file, which obviously "doesn't reboot" either -- they
+    # override CUT_FAILSAFE_SLEEP_S to 0 so this is instant there, not a
+    # real failure.)
+    sleep "$CUT_FAILSAFE_SLEEP_S"
+    echo "cs370-durability: sysrq-trigger returned without rebooting, something is wrong" >&2
+    exit 1
 }
 
 # Stop condition 1: sentinel, checked before anything else.
@@ -302,7 +349,6 @@ RUN_SECONDS=$(( RUN_SECONDS_MIN + RANDOM % (RUN_SECONDS_MAX - RUN_SECONDS_MIN + 
 echo "cs370-durability: cycle $cycle, letting the pipeline write for ${RUN_SECONDS}s before the next cut"
 sleep "$RUN_SECONDS"
 
-boot_id="$(cat "$DATA_DIR/boot_id" 2>/dev/null || true)"
 # $DATA_DIR/boot_id is not created fresh each boot -- seglog_next_boot_id()
 # (src/store/seglog.c) reads the existing counter and rewrites it +1 at
 # store startup, so the file persists the *previous* boot's id across a
@@ -316,9 +362,27 @@ boot_id="$(cat "$DATA_DIR/boot_id" 2>/dev/null || true)"
 # -1. Comparing against the highest boot_id this script has ever actually
 # cut with (last_boot_id, strictly monotonic -- see seglog_next_boot_id)
 # catches that: a real new boot always reads a strictly greater number.
-if [ -z "$boot_id" ] || [ "$boot_id" -le "$last_boot_id" ]; then
-    echo "cs370-durability: no fresh $DATA_DIR/boot_id yet (store hasn't started, or boot_id=$boot_id is stale vs. last_boot_id=$last_boot_id) -- skipping this boot, not counted as a cycle" >&2
-    exit 0
+#
+# Bounded retry, not a single check: if the store is merely slow rather
+# than dead, waiting a bit longer here still lets this boot measure
+# cleanly. If it's still not fresh after BOOT_ID_WAIT_RETRIES, give up on
+# *measuring* this boot but still reboot (via cut_now below) so the run
+# keeps moving rather than stalling until a human reboots it by hand.
+boot_id=""
+for _attempt in $(seq 0 "$BOOT_ID_WAIT_RETRIES"); do
+    boot_id="$(cat "$DATA_DIR/boot_id" 2>/dev/null || true)"
+    if [ -n "$boot_id" ] && [ "$boot_id" -gt "$last_boot_id" ]; then
+        break
+    fi
+    boot_id=""
+    if [ "$_attempt" -lt "$BOOT_ID_WAIT_RETRIES" ]; then
+        sleep "$BOOT_ID_WAIT_DELAY_S"
+    fi
+done
+
+if [ -z "$boot_id" ]; then
+    echo "cs370-durability: no fresh $DATA_DIR/boot_id after $BOOT_ID_WAIT_RETRIES retries (store hasn't started, or stayed stale vs. last_boot_id=$last_boot_id) -- this boot is not counted, rebooting anyway so the run doesn't stall" >&2
+    cut_now "giving up on a fresh boot_id, not counted"
 fi
 
 cut_ts="$(now_s)"
@@ -330,26 +394,4 @@ pending_boot_id="$boot_id"
 pending_run_seconds="$RUN_SECONDS"
 save_state
 
-# Preflight: distinguish "sysrq is disabled system-wide" from whatever
-# generic I/O error the trigger write below would otherwise produce (a
-# plain `echo b > path` failure under `set -e` prints only bash's own
-# "path: Permission denied"-style message, with no hint of *why*).
-# pending state (saved above) is already set either way, so this is
-# bounded-safe via MAX_BOOT_ATTEMPTS same as any other failure here --
-# just more diagnosable than a bare I/O error would have been.
-sysrq_value="$(cat "$SYSRQ_CONTROL" 2>/dev/null || echo "unreadable")"
-if [ "$sysrq_value" = "0" ]; then
-    echo "cs370-durability: $SYSRQ_CONTROL reads 0 (sysrq fully disabled) -- cannot cut power via $SYSRQ_TRIGGER this boot" >&2
-    exit 1
-fi
-
-echo "cs370-durability: cutting now (boot_id=$boot_id, cut_ts=$cut_ts, cut_mono_ns=$cut_mono_ns)"
-echo b > "$SYSRQ_TRIGGER"
-# Should not return -- sysrq-b reboots immediately. If it somehow didn't,
-# fail loudly rather than silently leaving pending state set with nothing
-# having actually happened. (Tests point SYSRQ_TRIGGER at a plain file,
-# which obviously "doesn't reboot" either -- they override
-# CUT_FAILSAFE_SLEEP_S to 0 so this is instant there, not a real failure.)
-sleep "$CUT_FAILSAFE_SLEEP_S"
-echo "cs370-durability: sysrq-trigger returned without rebooting, something is wrong" >&2
-exit 1
+cut_now "boot_id=$boot_id, cut_ts=$cut_ts, cut_mono_ns=$cut_mono_ns"

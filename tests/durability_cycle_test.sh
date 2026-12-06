@@ -46,6 +46,8 @@ export CS370_DURABILITY_CUT_FAILSAFE_SLEEP_S=0
 export CS370_DURABILITY_RUN_SECONDS_MIN=0
 export CS370_DURABILITY_RUN_SECONDS_MAX=0
 export CS370_DURABILITY_SETTLE_SECONDS=0
+export CS370_DURABILITY_BOOT_ID_WAIT_RETRIES=1
+export CS370_DURABILITY_BOOT_ID_WAIT_DELAY_S=0
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
@@ -99,11 +101,14 @@ assert_boot "DONE sentinel" 0 "$BOOT_RC" "$BOOT_OUTPUT" "DONE sentinel present"
 rm -rf "$STATE_DIR"
 
 # --- Test 2: boot-attempt cap trips independently of the cycle counter ---
+# Each boot with no boot_id available now reboots anyway after its bounded
+# wait (#34 review: the old version just exited 0 and stalled here forever
+# instead) -- the cap must still trip on attempt count, not on cuts.
 export CS370_DURABILITY_MAX_BOOT_ATTEMPTS=2
 export CS370_DURABILITY_CYCLES=100  # never reachable here: no boot_id ever appears
 rm -f "$DATA_DIR/boot_id"
-run_boot; assert_boot "boot_attempt 1/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no fresh $DATA_DIR/boot_id yet"
-run_boot; assert_boot "boot_attempt 2/2" 0 "$BOOT_RC" "$BOOT_OUTPUT" "no fresh $DATA_DIR/boot_id yet"
+run_boot; assert_boot "boot_attempt 1/2: no boot_id, reboots anyway" 1 "$BOOT_RC" "$BOOT_OUTPUT" "rebooting anyway"
+run_boot; assert_boot "boot_attempt 2/2: no boot_id, reboots anyway" 1 "$BOOT_RC" "$BOOT_OUTPUT" "rebooting anyway"
 run_boot; assert_boot "boot_attempt cap trips" 1 "$BOOT_RC" "$BOOT_OUTPUT" "exceeds the 2 cap"
 [ -e "$STATE_DIR/DONE" ] || fail "boot_attempt cap: stop_for_good should have left a DONE sentinel"
 unset CS370_DURABILITY_MAX_BOOT_ATTEMPTS
@@ -193,11 +198,13 @@ assert_boot "boot F: first cut, boot_id=300 accepted" 1 "$BOOT_RC" "$BOOT_OUTPUT
 # Boot G: boot_id=300's segment is in place (so the *measurement* half of
 # this boot succeeds), but $DATA_DIR/boot_id was never updated -- the
 # store this boot is modeled as dead/slow. Must measure cycle 0 for real,
-# then refuse to treat the still-300 file as a new cut.
+# then -- after its bounded wait for a fresh id gives up -- still reboot
+# anyway rather than stall (#34 review), just without counting this boot
+# as a new measured cut.
 write_segment 300 1
 run_boot
-assert_boot "boot G: measures cycle 0, then refuses the stale boot_id" 0 "$BOOT_RC" "$BOOT_OUTPUT" "stale vs. last_boot_id=300"
-case "$BOOT_OUTPUT" in *"cutting now"*) fail "boot G: must not have cut again on a stale boot_id:
+assert_boot "boot G: measures cycle 0, then reboots anyway despite the stale boot_id" 1 "$BOOT_RC" "$BOOT_OUTPUT" "stale vs. last_boot_id=300"
+case "$BOOT_OUTPUT" in *"cutting now (giving up"*) ;; *) fail "boot G: must still reboot even though the stale boot_id isn't counted as a new cut:
 $BOOT_OUTPUT" ;; esac
 # shellcheck disable=SC1090
 ( . "$STATE_DIR/state"
