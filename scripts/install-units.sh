@@ -20,7 +20,9 @@
 # (a crash loop with Restart=on-failure can look "active" between tries).
 #
 # Overrides (for tests/install_units_test.sh): CS370_SYSTEMCTL (default
-# "systemctl --user"), CS370_JOURNALCTL (default "journalctl --user"),
+# "systemctl --user"), CS370_JOURNALCTL (default "journalctl"; the Pi keeps
+# no per-user journal, so logs are read with --user-unit from the system
+# journal, which gerritt can read as a member of adm),
 # CS370_UNIT_DIR (default ~/.config/systemd/user), CS370_SETTLE_S (default 10).
 set -euo pipefail
 
@@ -31,7 +33,7 @@ venv="${2:?$USAGE}"
 unit_dir="${CS370_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
 settle="${CS370_SETTLE_S:-10}"
 read -r -a sysctl <<< "${CS370_SYSTEMCTL:-systemctl --user}"
-read -r -a jctl <<< "${CS370_JOURNALCTL:-journalctl --user}"
+read -r -a jctl <<< "${CS370_JOURNALCTL:-journalctl}"
 
 die() { echo "install-units: $*" >&2; exit 1; }
 
@@ -97,7 +99,7 @@ for name in "${wanted[@]}"; do
     n1="$("${sysctl[@]}" show -p NRestarts --value "$name" || echo '?')"
     if [ "$state" != "active" ] || [ "$n1" != "${restarts0[$i]}" ]; then
         echo "UNHEALTHY $name: state=$state restarts ${restarts0[$i]}->$n1" >&2
-        "${jctl[@]}" -u "$name" -n 30 --no-pager >&2 || true
+        "${jctl[@]}" --user-unit="$name" -n 30 --no-pager >&2 || true
         bad=1
     else
         echo "healthy $name"

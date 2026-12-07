@@ -96,7 +96,7 @@ grep -q "restart failed" "$WORK/out" || fail "restart failure not named: $(cat "
 reset; echo cs370-store.service > "$WORK/inactive"
 run && fail "inactive unit did not fail the script"
 grep -q "UNHEALTHY cs370-store.service" "$WORK/out" || fail "inactive unit not reported"
-grep -q "journal for -u cs370-store.service" "$WORK/out" || fail "journal not shown for unhealthy unit"
+grep -q "journal for --user-unit=cs370-store.service" "$WORK/out" || fail "journal not shown for unhealthy unit"
 
 # --- 5. health check: crash loop (NRestarts grew during the settle)
 reset; echo cs370-hub.service > "$WORK/looping"
