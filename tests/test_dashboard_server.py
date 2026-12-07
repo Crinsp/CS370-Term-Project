@@ -1,0 +1,158 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dashboard import auth
+from dashboard.auth import ConfigError
+from dashboard.server import create_app
+
+REPO = Path(__file__).resolve().parent.parent
+
+MIN_OK = (
+    "format=1\nname=gecko1\nspecies_preset=custom\n"
+    "target_rh_min=40\ntarget_rh_max=60\ntarget_temp_min=24\ntarget_temp_max=30\n"
+)
+
+
+class DashboardCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run(["make", "build/profilecheck"], cwd=REPO, check=True, capture_output=True)
+
+    def setUp(self):
+        auth._attempts.clear()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patch = mock.patch.dict(
+            os.environ,
+            {"CS370_DASHBOARD_PASSWORD": "testpass", "CS370_DATA_DIR": self._tmp.name},
+            clear=False,
+        )
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.app = create_app()
+        self.client = self.app.test_client()
+
+    def login(self):
+        return self.client.post("/login", data={"password": "testpass"},
+                                 follow_redirects=True)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_refuses_to_start_without_a_password(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ConfigError):
+                create_app()
+
+
+class LoginGateTests(DashboardCase):
+    def test_root_redirects_to_login_when_not_authed(self):
+        resp = self.client.get("/", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("/login", resp.headers["Location"])
+
+    def test_wrong_password_does_not_authenticate(self):
+        resp = self.client.post("/login", data={"password": "nope"})
+        self.assertIn(b"Wrong password", resp.data)
+        resp = self.client.get("/", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+
+    def test_correct_password_authenticates(self):
+        resp = self.login()
+        self.assertEqual(resp.status_code, 200)
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_lockout_blocks_further_attempts(self):
+        for _ in range(auth._MAX_ATTEMPTS):
+            self.client.post("/login", data={"password": "nope"})
+        resp = self.client.post("/login", data={"password": "testpass"})
+        self.assertIn(b"Too many attempts", resp.data)
+
+    def test_logout_requires_login_again(self):
+        self.login()
+        self.client.post("/logout")
+        resp = self.client.get("/", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+
+
+class IndexPageTests(DashboardCase):
+    def test_shows_unavailable_banner_with_no_status_json(self):
+        self.login()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CS370_RUN_DIR", None)
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+            resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"Live status unavailable", resp.data)
+
+
+class ApiHistoryRouteTests(DashboardCase):
+    def test_bad_metric_is_400(self):
+        self.login()
+        resp = self.client.get("/api/history?metric=bogus")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("error", resp.get_json())
+
+    def test_missing_rollup_dir_is_a_clean_200(self):
+        self.login()
+        resp = self.client.get("/api/history?metric=rh")  # default range, no data written yet
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertEqual(body["points"], [])
+        self.assertTrue(body["problems"])
+
+    def test_requires_login(self):
+        resp = self.client.get("/api/history?metric=rh", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+
+
+class ProfileRoutesTests(DashboardCase):
+    def test_create_list_edit_activate_delete_flow(self):
+        self.login()
+
+        resp = self.client.post("/profiles", data={"name": "gecko1", "text": MIN_OK},
+                                 follow_redirects=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"gecko1", resp.data)
+
+        resp = self.client.get("/profiles/gecko1/edit")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"target_rh_min", resp.data)
+
+        resp = self.client.post("/profiles/gecko1/activate", follow_redirects=True)
+        self.assertEqual(resp.status_code, 200)
+
+        resp = self.client.post("/profiles/gecko1/delete", follow_redirects=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(b">gecko1<", resp.data)
+
+    def test_invalid_profile_text_is_rejected_with_message_shown(self):
+        self.login()
+        bad = MIN_OK + "sunlight=blazing\n"
+        resp = self.client.post("/profiles", data={"name": "gecko1", "text": bad})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"sunlight", resp.data)
+
+    def test_name_url_mismatch_is_rejected(self):
+        self.login()
+        self.client.post("/profiles", data={"name": "gecko1", "text": MIN_OK})
+        other = MIN_OK.replace("name=gecko1", "name=gecko2")
+        resp = self.client.post("/profiles/gecko1", data={"text": other})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_edit_nonexistent_profile_is_404(self):
+        self.login()
+        resp = self.client.get("/profiles/doesnotexist/edit")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_profile_routes_require_login(self):
+        resp = self.client.get("/profiles", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+
+
+if __name__ == "__main__":
+    unittest.main()

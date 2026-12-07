@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Koba Cage{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+{% if session.get('authed') %}
+<nav>
+  <a href="{{ url_for('index') }}">Status</a>
+  <a href="{{ url_for('history_page') }}">History</a>
+  <a href="{{ url_for('profiles_list') }}">Profiles</a>
+  <form method="post" action="{{ url_for('logout') }}">
+    <button type="submit" class="secondary">Log out</button>
+  </form>
+</nav>
+{% endif %}
+<main>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Profiles - Koba Cage{% endblock %}
+{% block content %}
+<h1>Profiles</h1>
+<p>A profile holds the target ranges <em>you</em> want for this tank -- nothing
+here is measured. Species presets aren't available yet (the source data for
+them doesn't exist in the project yet), so fill in ranges by hand below.</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<div class="card">
+  <table>
+    <tr><th>Name</th><th>Active</th><th></th></tr>
+    {% for name in names %}
+    <tr>
+      <td>{{ name }}</td>
+      <td>{% if name == active %}yes{% endif %}</td>
+      <td>
+        <a href="{{ url_for('profiles_edit', name=name) }}">edit</a>
+        {% if name != active %}
+        <form method="post" action="{{ url_for('profiles_activate', name=name) }}" style="display:inline">
+          <button type="submit" class="secondary">activate</button>
+        </form>
+        {% endif %}
+        <form method="post" action="{{ url_for('profiles_delete', name=name) }}" style="display:inline"
+              onsubmit="return confirm('Delete {{ name }}?')">
+          <button type="submit" class="danger">delete</button>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="3">No profiles yet.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+<p><a href="{{ url_for('profiles_new') }}"><button type="button">New profile</button></a></p>
+{% endblock %}

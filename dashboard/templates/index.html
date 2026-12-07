@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Status - Koba Cage{% endblock %}
+{% block content %}
+<h1>Koba's cage, right now</h1>
+<p>Advisory only: this page never controls anything. Mist and heat decisions are yours.</p>
+
+{% if not status.ok %}
+<div class="banner-unavailable">
+  <strong>Live status unavailable.</strong> {{ status.reason }}
+  <br>History below still reflects what has actually been recorded.
+</div>
+{% else %}
+  {% for src, label, unit, field in [("dht", "Temperature / humidity", "", "dht"),
+                                      ("light", "Light", "lux", "light")] %}
+  {% set s = status.sources[src] %}
+  <div class="card">
+    <h2>
+      {{ label }}
+      <span class="state-{{ s.state }}">{{ s.state|upper }}</span>
+      {% if s.fake %}<span class="badge-fake">FAKE</span>{% endif %}
+      {% if s.suspect %}<span class="badge-suspect">SUSPECT</span>{% endif %}
+    </h2>
+    {% if s.state == "dead" %}
+      <p>No reading. The sensor has not reported in too long to trust.</p>
+    {% elif src == "dht" %}
+      <p>
+        Temp: {{ "%.1f"|format(s.value.temp_c) if s.value.temp_c is not none else "--" }} &deg;C
+        &nbsp; RH: {{ "%.1f"|format(s.value.rh) if s.value.rh is not none else "--" }} %
+      </p>
+    {% else %}
+      <p>Lux: {{ "%.1f"|format(s.value.lux) if s.value.lux is not none else "--" }}</p>
+    {% endif %}
+    {% if s.age_s is not none %}<p>Last sample {{ "%.0f"|format(s.age_s) }}s ago.</p>{% endif %}
+  </div>
+  {% endfor %}
+{% endif %}
+{% endblock %}
