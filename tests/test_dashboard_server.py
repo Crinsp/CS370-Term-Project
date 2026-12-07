@@ -40,6 +40,10 @@ class DashboardCase(unittest.TestCase):
         return self.client.post("/login", data={"password": "testpass"},
                                  follow_redirects=True)
 
+    def csrf(self):
+        with self.client.session_transaction() as sess:
+            return sess["csrf_token"]
+
 
 class ConfigTests(unittest.TestCase):
     def test_refuses_to_start_without_a_password(self):
@@ -66,6 +70,17 @@ class LoginGateTests(DashboardCase):
         resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
 
+    def test_next_to_another_site_is_ignored(self):
+        for evil in ("//evil.example/x", "/\\evil.example/x", "http://evil.example/x"):
+            resp = self.client.post(f"/login?next={evil}", data={"password": "testpass"})
+            self.assertEqual(resp.status_code, 302)
+            self.assertEqual(resp.headers["Location"], "/")
+
+    def test_next_to_a_local_path_is_honored(self):
+        resp = self.client.post("/login?next=/history", data={"password": "testpass"})
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.headers["Location"], "/history")
+
     def test_lockout_blocks_further_attempts(self):
         for _ in range(auth._MAX_ATTEMPTS):
             self.client.post("/login", data={"password": "nope"})
@@ -74,9 +89,14 @@ class LoginGateTests(DashboardCase):
 
     def test_logout_requires_login_again(self):
         self.login()
-        self.client.post("/logout")
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
         resp = self.client.get("/", follow_redirects=False)
         self.assertEqual(resp.status_code, 302)
+
+    def test_logout_without_csrf_token_is_rejected(self):
+        self.login()
+        resp = self.client.post("/logout")
+        self.assertEqual(resp.status_code, 400)
 
 
 class IndexPageTests(DashboardCase):
@@ -114,7 +134,8 @@ class ProfileRoutesTests(DashboardCase):
     def test_create_list_edit_activate_delete_flow(self):
         self.login()
 
-        resp = self.client.post("/profiles", data={"name": "gecko1", "text": MIN_OK},
+        resp = self.client.post("/profiles",
+                                 data={"name": "gecko1", "text": MIN_OK, "csrf_token": self.csrf()},
                                  follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
         self.assertIn(b"gecko1", resp.data)
@@ -123,25 +144,34 @@ class ProfileRoutesTests(DashboardCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn(b"target_rh_min", resp.data)
 
-        resp = self.client.post("/profiles/gecko1/activate", follow_redirects=True)
+        resp = self.client.post("/profiles/gecko1/activate", data={"csrf_token": self.csrf()},
+                                 follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
 
-        resp = self.client.post("/profiles/gecko1/delete", follow_redirects=True)
+        resp = self.client.post("/profiles/gecko1/delete", data={"csrf_token": self.csrf()},
+                                 follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn(b">gecko1<", resp.data)
 
     def test_invalid_profile_text_is_rejected_with_message_shown(self):
         self.login()
         bad = MIN_OK + "sunlight=blazing\n"
-        resp = self.client.post("/profiles", data={"name": "gecko1", "text": bad})
+        resp = self.client.post("/profiles",
+                                 data={"name": "gecko1", "text": bad, "csrf_token": self.csrf()})
         self.assertEqual(resp.status_code, 400)
         self.assertIn(b"sunlight", resp.data)
 
     def test_name_url_mismatch_is_rejected(self):
         self.login()
-        self.client.post("/profiles", data={"name": "gecko1", "text": MIN_OK})
+        self.client.post("/profiles",
+                          data={"name": "gecko1", "text": MIN_OK, "csrf_token": self.csrf()})
         other = MIN_OK.replace("name=gecko1", "name=gecko2")
-        resp = self.client.post("/profiles/gecko1", data={"text": other})
+        resp = self.client.post("/profiles/gecko1", data={"text": other, "csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_create_without_csrf_token_is_rejected(self):
+        self.login()
+        resp = self.client.post("/profiles", data={"name": "gecko1", "text": MIN_OK})
         self.assertEqual(resp.status_code, 400)
 
     def test_edit_nonexistent_profile_is_404(self):

@@ -17,11 +17,13 @@ them doesn't exist in the project yet), so fill in ranges by hand below.</p>
         <a href="{{ url_for('profiles_edit', name=name) }}">edit</a>
         {% if name != active %}
         <form method="post" action="{{ url_for('profiles_activate', name=name) }}" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
           <button type="submit" class="secondary">activate</button>
         </form>
         {% endif %}
         <form method="post" action="{{ url_for('profiles_delete', name=name) }}" style="display:inline"
               onsubmit="return confirm('Delete {{ name }}?')">
+          <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
           <button type="submit" class="danger">delete</button>
         </form>
       </td>

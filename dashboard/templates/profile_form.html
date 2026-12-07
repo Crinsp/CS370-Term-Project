@@ -5,6 +5,7 @@
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 <div class="card">
   <form method="post" action="{{ url_for('profiles_create') if is_new else url_for('profiles_save', name=name) }}">
+    <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
     {% if is_new %}
     <p><label>Name (1-32 chars, letters/digits/_/-, must match the <code>name=</code> line below):<br>
       <input type="text" name="name" value="{{ name }}" required pattern="[A-Za-z0-9_-]{1,32}"></label></p>

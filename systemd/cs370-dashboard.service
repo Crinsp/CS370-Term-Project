@@ -21,6 +21,9 @@ Description=cs370 dashboard (LAN-only web GUI, dashboard/README.md)
 Type=simple
 WorkingDirectory=@CS370_REPO@
 ExecStart=@CS370_REPO@/.venv/bin/python -m dashboard
+# No KillSignal= needed: systemd's default stop signal is SIGTERM, which
+# dashboard/__main__.py now catches to shut the server down cleanly and
+# exit 0 (CLAUDE.md: supervisable, clean exit codes).
 Restart=on-failure
 RestartSec=2
 

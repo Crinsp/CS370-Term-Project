@@ -22,6 +22,10 @@
     </h2>
     {% if s.state == "dead" %}
       <p>No reading. The sensor has not reported in too long to trust.</p>
+    {% elif s.state == "stale" %}
+      <p>No current reading. The last sample is too old to trust.</p>
+    {% elif s.suspect %}
+      <p>No current reading. The latest value failed a plausibility check.</p>
     {% elif src == "dht" %}
       <p>
         Temp: {{ "%.1f"|format(s.value.temp_c) if s.value.temp_c is not none else "--" }} &deg;C

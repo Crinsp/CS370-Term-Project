@@ -13,6 +13,7 @@
   <a href="{{ url_for('history_page') }}">History</a>
   <a href="{{ url_for('profiles_list') }}">Profiles</a>
   <form method="post" action="{{ url_for('logout') }}">
+    <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
     <button type="submit" class="secondary">Log out</button>
   </form>
 </nav>

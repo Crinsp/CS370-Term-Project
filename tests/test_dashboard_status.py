@@ -88,6 +88,26 @@ class ReadStatusTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["sources"]["dht"]["state"], "dead")
 
+    def test_live_claim_past_the_sources_own_period_is_downgraded_to_stale(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["dht"]["age_s"] = st.MAX_LIVE_AGE_S["dht"] + 1
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["sources"]["dht"]["state"], "stale")
+        # light is still within its own (shorter) period, untouched
+        self.assertEqual(result["sources"]["light"]["state"], "live")
+
+    def test_live_claim_with_no_age_at_all_is_downgraded_to_stale(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["light"]["age_s"] = None
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["sources"]["light"]["state"], "stale")
+
 
 if __name__ == "__main__":
     unittest.main()

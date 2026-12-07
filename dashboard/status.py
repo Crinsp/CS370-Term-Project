@@ -41,6 +41,16 @@ STATES = ("live", "stale", "dead")
 # a slow Pi without claiming a dead hub is live for too long).
 MAX_FILE_AGE_S = 10.0
 
+# Per-source ceiling on age_s for a "live" claim to be trusted, matching the
+# hub's own LIVE condition in docs/design/01-architecture.md ("a valid,
+# non-MISSING sample within 3 sample periods": DHT 6s, light 1.5s). A "live"
+# state whose age_s is missing or past this is shown as stale instead of
+# trusting the hub's label -- CLAUDE.md requires a stale source be stated
+# plainly, not shown as current, and this is the one place that can catch a
+# hub that keeps writing status.json but stopped getting fresh samples for
+# just one source.
+MAX_LIVE_AGE_S = {"dht": 6.0, "light": 1.5}
+
 
 class StatusUnavailable(Exception):
     """str(e) is a plain, user-facing reason; never raised past read_status()."""
@@ -119,4 +129,12 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
     except StatusUnavailable as e:
         return {"ok": False, "reason": str(e)}
 
-    return {"ok": True, "generated_at": data.get("generated_at"), "sources": sources}
+    checked = {}
+    for name in SOURCES:
+        src = dict(sources[name])
+        age = src.get("age_s")
+        if src["state"] == "live" and (age is None or age > MAX_LIVE_AGE_S[name]):
+            src["state"] = "stale"
+        checked[name] = src
+
+    return {"ok": True, "generated_at": data.get("generated_at"), "sources": checked}

@@ -11,12 +11,16 @@ VENV="$HOME/.local/share/cs370/venv"
 # clash with anyone testing on the hardware.
 "$VENV/bin/python" -c "import sensors.hardware"
 
-# Once there's a long-running app, install it as a user service
-# (see README "Running the app as a service") and it gets restarted here.
-if systemctl --user cat cs370.service >/dev/null 2>&1; then
-    systemctl --user restart cs370.service
-    echo "restarted cs370.service"
-fi
+# Restart whichever of the real cs370-*.service user units (systemd/) are
+# installed. cs370-durability.service is a root-owned oneshot boot-time
+# test, not a long-running app, so it is not in this list.
+for svc in cs370-dashboard cs370-hub cs370-store cs370-rollup \
+           cs370-sensord-dht cs370-sensord-light; do
+    if systemctl --user cat "$svc.service" >/dev/null 2>&1; then
+        systemctl --user restart "$svc.service"
+        echo "restarted $svc.service"
+    fi
+done
 
 echo "${GITHUB_REF_NAME:-unknown}" > VERSION
 echo "Deployed ${GITHUB_REF_NAME:-unknown} (${GITHUB_SHA:-unknown}) at $(date)"

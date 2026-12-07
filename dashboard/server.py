@@ -14,9 +14,11 @@ Data sources, both already built elsewhere and only read here:
     (yet) pre-fill one from a species preset table, which does not exist
     yet (docs/design/09-profiles.md: "Species presets: next change").
 """
+import hmac
 import os
+import secrets
 
-from flask import Flask, redirect, render_template, request, session, url_for
+from flask import Flask, abort, redirect, render_template, request, session, url_for
 
 from dashboard import api, auth, status
 from tools import profile as pf
@@ -30,6 +32,18 @@ target_temp_min=24
 target_temp_max=30
 """
 
+CSRF_KEY = "csrf_token"
+
+
+def _safe_next(dest: str | None) -> str:
+    """Only a same-site path is accepted for ?next=; anything else (an
+    absolute URL, or //host and /\\host, which browsers also treat as
+    network-path references) falls back to the index -- a correct login
+    must not be able to redirect off this device."""
+    if not dest or not dest.startswith("/") or dest.startswith("//") or dest.startswith("/\\"):
+        return url_for("index")
+    return dest
+
 
 def create_app() -> Flask:
     app = Flask(__name__)
@@ -37,6 +51,10 @@ def create_app() -> Flask:
     # logged in across a service restart); CS370_DASHBOARD_SECRET lets an
     # operator keep sessions alive across restarts if they want to.
     app.secret_key = os.environ.get("CS370_DASHBOARD_SECRET") or os.urandom(32)
+    # Lax blocks a cross-site <form> POST (another site's page submitting to
+    # this one) from carrying the session cookie at all; the per-request
+    # CSRF token below is the primary defense, this is belt-and-suspenders.
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     # Raises auth.ConfigError at startup if no password is set -- see
     # dashboard/auth.py: an unconfigured dashboard must refuse to run, not
     # come up open on the LAN.
@@ -50,7 +68,21 @@ def create_app() -> Flask:
         if request.endpoint in ("login", "static"):
             return None
         if not session.get(auth.SESSION_KEY):
-            return redirect(url_for("login", next=request.path))
+            return redirect(url_for("login", next=_safe_next(request.path)))
+        # A per-session token, embedded by every template as a hidden
+        # field; generated here (for every request, not just POST) so a
+        # freshly rendered GET always has one to hand back on the next
+        # POST. A state-changing POST (profiles create/save/activate/
+        # delete, logout) without a match is rejected -- the session
+        # cookie alone is not enough to prove the request came from this
+        # site's own form, not another site's.
+        token = session.get(CSRF_KEY)
+        if not token:
+            token = secrets.token_urlsafe(32)
+            session[CSRF_KEY] = token
+        if request.method == "POST":
+            if not hmac.compare_digest(token, request.form.get("csrf_token", "")):
+                abort(400)
         return None
 
     @app.route("/login", methods=["GET", "POST"])
@@ -63,8 +95,7 @@ def create_app() -> Flask:
             elif auth.check_password(request.remote_addr or "unknown",
                                       request.form.get("password", "")):
                 session[auth.SESSION_KEY] = True
-                dest = request.args.get("next") or url_for("index")
-                return redirect(dest)
+                return redirect(_safe_next(request.args.get("next")))
             else:
                 error = "Wrong password."
         return render_template("login.html", error=error)
@@ -72,6 +103,7 @@ def create_app() -> Flask:
     @app.route("/logout", methods=["POST"])
     def logout():
         session.pop(auth.SESSION_KEY, None)
+        session.pop(CSRF_KEY, None)
         return redirect(url_for("login"))
 
     @app.route("/")
