@@ -17,6 +17,7 @@ Data sources, both already built elsewhere and only read here:
 import hmac
 import os
 import secrets
+import sys
 
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 
@@ -63,19 +64,30 @@ def create_app() -> Flask:
     def profiles_dir() -> str:
         return pf.default_profiles_dir()
 
+    def _profiles_context(error: str | None = None):
+        """(names, active, error) for rendering profiles.html. A
+        ProfileError from list_profiles/get_active themselves (e.g. the
+        profiles dir just went unreadable) degrades to an empty list
+        instead of turning an already-erroring page into an unhandled
+        500; it's logged either way."""
+        try:
+            return pf.list_profiles(profiles_dir()), pf.get_active(profiles_dir()), error
+        except pf.ProfileError as e:
+            print(f"dashboard: {e}", file=sys.stderr)
+            return [], None, error or str(e)
+
     @app.before_request
     def require_login():
         if request.endpoint in ("login", "static"):
             return None
         if not session.get(auth.SESSION_KEY):
-            return redirect(url_for("login", next=_safe_next(request.path)))
-        # A per-session token, embedded by every template as a hidden
-        # field; generated here (for every request, not just POST) so a
-        # freshly rendered GET always has one to hand back on the next
-        # POST. A state-changing POST (profiles create/save/activate/
-        # delete, logout) without a match is rejected -- the session
-        # cookie alone is not enough to prove the request came from this
-        # site's own form, not another site's.
+            # Only a GET's path is a legitimate post-login destination; a
+            # POST-only route would otherwise redirect back to itself as a
+            # GET after login and 405.
+            next_dest = request.path if request.method == "GET" else None
+            return redirect(url_for("login", next=_safe_next(next_dest)))
+        # A per-session CSRF token, embedded by every template as a hidden
+        # field and checked on every state-changing POST.
         token = session.get(CSRF_KEY)
         if not token:
             token = secrets.token_urlsafe(32)
@@ -130,9 +142,8 @@ def create_app() -> Flask:
 
     @app.route("/profiles")
     def profiles_list():
-        names = pf.list_profiles(profiles_dir())
-        active = pf.get_active(profiles_dir())
-        return render_template("profiles.html", names=names, active=active, error=None)
+        names, active, error = _profiles_context()
+        return render_template("profiles.html", names=names, active=active, error=error)
 
     @app.route("/profiles/new")
     def profiles_new():
@@ -144,8 +155,9 @@ def create_app() -> Flask:
         try:
             text = pf.read_text(profiles_dir(), name)
         except pf.ProfileError as e:
-            return render_template("profiles.html", names=pf.list_profiles(profiles_dir()),
-                                    active=pf.get_active(profiles_dir()), error=str(e)), 404
+            names, active, error = _profiles_context(str(e))
+            return render_template("profiles.html", names=names, active=active,
+                                    error=error), 404
         return render_template("profile_form.html", name=name, text=text, is_new=False,
                                 error=None)
 
@@ -153,7 +165,13 @@ def create_app() -> Flask:
     def profiles_create():
         name = request.form.get("name", "")
         text = request.form.get("text", "")
-        if name in pf.list_profiles(profiles_dir()):
+        try:
+            existing = pf.list_profiles(profiles_dir())
+        except pf.ProfileError as e:
+            print(f"dashboard: {e}", file=sys.stderr)
+            return render_template("profile_form.html", name=name, text=text, is_new=True,
+                                    error=str(e)), 500
+        if name in existing:
             return render_template("profile_form.html", name=name, text=text, is_new=True,
                                     error=f"A profile named {name!r} already exists. "
                                           f"Edit it instead of creating a new one."), 400
@@ -179,8 +197,9 @@ def create_app() -> Flask:
         try:
             pf.set_active(profiles_dir(), name)
         except pf.ProfileError as e:
-            return render_template("profiles.html", names=pf.list_profiles(profiles_dir()),
-                                    active=pf.get_active(profiles_dir()), error=str(e)), 400
+            names, active, error = _profiles_context(str(e))
+            return render_template("profiles.html", names=names, active=active,
+                                    error=error), 400
         return redirect(url_for("profiles_list"))
 
     @app.route("/profiles/<name>/delete", methods=["POST"])
@@ -188,8 +207,9 @@ def create_app() -> Flask:
         try:
             pf.delete(profiles_dir(), name)
         except pf.ProfileError as e:
-            return render_template("profiles.html", names=pf.list_profiles(profiles_dir()),
-                                    active=pf.get_active(profiles_dir()), error=str(e)), 400
+            names, active, error = _profiles_context(str(e))
+            return render_template("profiles.html", names=names, active=active,
+                                    error=error), 400
         return redirect(url_for("profiles_list"))
 
     return app

@@ -29,6 +29,7 @@ import os
 import signal
 import sys
 import threading
+import time
 
 from werkzeug.serving import make_server
 
@@ -37,10 +38,30 @@ from dashboard.server import create_app
 
 HEARTBEAT_S = 30.0  # CLAUDE.md: heartbeat within 60s
 SERVE_POLL_S = 0.5  # how often serve_forever() wakes to check for shutdown()
+MAIN_POLL_S = 1.0  # how often the loop below notices stop or a dead serving thread
 
 
 def _heartbeat(pid: int, port: int) -> None:
     print(f"dashboard alive pid={pid} port={port}", flush=True)
+
+
+def _supervise(serving: threading.Thread, stop: threading.Event, pid: int, port: int) -> int:
+    """Prints a heartbeat at start and every HEARTBEAT_S, until stop is set
+    (a clean exit, code 0) or the serving thread dies first (exit 1,
+    logged) -- without this check the loop would keep claiming "alive"
+    on a dashboard that has quietly stopped serving, which is worse than
+    no heartbeat at all for anything supervising this process."""
+    _heartbeat(pid, port)
+    next_heartbeat = time.monotonic() + HEARTBEAT_S
+    while not stop.is_set():
+        if not serving.is_alive():
+            print("dashboard: serving thread died; exiting", file=sys.stderr)
+            return 1
+        if time.monotonic() >= next_heartbeat:
+            _heartbeat(pid, port)
+            next_heartbeat = time.monotonic() + HEARTBEAT_S
+        stop.wait(timeout=MAIN_POLL_S)
+    return 0
 
 
 def main() -> int:
@@ -59,11 +80,8 @@ def main() -> int:
         return 1
 
     try:
-        # werkzeug's own BaseWSGIServer already catches a bind failure
-        # (port in use, bad host, permission denied) and exits 1 with its
-        # own message -- this is a second net around that, since relying on
-        # a dependency's internal behavior to satisfy CLAUDE.md's "every
-        # syscall's error path handled and logged" would be fragile.
+        # werkzeug already exits 1 itself on most bind failures; this is a
+        # backstop, not relied on as the only handling.
         server = make_server(host, port, app, threaded=True)
     except OSError as e:
         print(f"dashboard: cannot bind {host}:{port}: {e}", file=sys.stderr)
@@ -77,14 +95,12 @@ def main() -> int:
                                 kwargs={"poll_interval": SERVE_POLL_S}, daemon=True)
     serving.start()
 
-    _heartbeat(os.getpid(), port)
-    while not stop.wait(timeout=HEARTBEAT_S):
-        _heartbeat(os.getpid(), port)
+    code = _supervise(serving, stop, os.getpid(), port)
 
     server.shutdown()
     server.server_close()
     serving.join()
-    return 0
+    return code
 
 
 if __name__ == "__main__":

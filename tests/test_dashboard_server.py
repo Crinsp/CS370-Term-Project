@@ -8,6 +8,7 @@ from unittest import mock
 from dashboard import auth
 from dashboard.auth import ConfigError
 from dashboard.server import create_app
+from tools import profile as pf
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -85,6 +86,16 @@ class LoginGateTests(DashboardCase):
         resp = self.client.post("/login?next=/history", data={"password": "testpass"})
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp.headers["Location"], "/history")
+
+    def test_unauthenticated_post_redirect_lands_on_index_not_a_405(self):
+        # A POST-only route's own path is not a safe "next": replaying it
+        # as a GET after login would 405 instead of landing somewhere real.
+        resp = self.client.post("/profiles/gecko1/delete", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+        self.assertNotIn("delete", resp.headers["Location"])
+        resp = self.client.post(resp.headers["Location"], data={"password": "testpass"},
+                                 follow_redirects=True)
+        self.assertEqual(resp.status_code, 200)
 
     def test_lockout_blocks_further_attempts(self):
         for _ in range(auth._MAX_ATTEMPTS):
@@ -217,6 +228,36 @@ class ProfileRoutesTests(DashboardCase):
     def test_profile_routes_require_login(self):
         resp = self.client.get("/profiles", follow_redirects=False)
         self.assertEqual(resp.status_code, 302)
+
+    def test_unreadable_profiles_dir_is_a_plain_error_not_a_500(self):
+        self.login()
+        with mock.patch("dashboard.server.pf.list_profiles",
+                         side_effect=pf.ProfileError("cannot read profiles: Permission denied")):
+            resp = self.client.get("/profiles")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"Permission denied", resp.data)
+
+    def test_unreadable_profiles_dir_on_create_is_a_plain_500_not_unhandled(self):
+        self.login()
+        with mock.patch("dashboard.server.pf.list_profiles",
+                         side_effect=pf.ProfileError("cannot read profiles: Permission denied")):
+            resp = self.client.post("/profiles",
+                                     data={"name": "gecko1", "text": MIN_OK,
+                                           "csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 500)
+        self.assertIn(b"Permission denied", resp.data)
+
+    def test_unreadable_profiles_dir_while_rendering_a_delete_error_degrades_gracefully(self):
+        self.login()
+        self.client.post("/profiles",
+                          data={"name": "gecko1", "text": MIN_OK, "csrf_token": self.csrf()})
+        with mock.patch("dashboard.server.pf.delete",
+                         side_effect=pf.ProfileError("no such profile: gecko1")), \
+             mock.patch("dashboard.server.pf.list_profiles",
+                        side_effect=pf.ProfileError("cannot read profiles: Permission denied")):
+            resp = self.client.post("/profiles/gecko1/delete", data={"csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"no such profile", resp.data)
 
 
 if __name__ == "__main__":

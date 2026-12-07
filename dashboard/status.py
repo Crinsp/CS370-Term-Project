@@ -136,8 +136,7 @@ def _validate_content(data, now: float) -> dict:
     # rewriting status.json with stale content inside would pass the mtime
     # check but not this one.
     generated_at = data.get("generated_at")
-    if isinstance(generated_at, bool) or not isinstance(generated_at, (int, float)) \
-            or not math.isfinite(generated_at):
+    if generated_at is None or not _finite_or_none(generated_at):
         raise StatusUnavailable(UNEXPECTED_SHAPE)
     content_age = now - generated_at
     if content_age > MAX_FILE_AGE_S:

@@ -10,9 +10,12 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
+
+from dashboard import __main__ as dashboard_main
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -74,6 +77,33 @@ class StartupFailureTests(unittest.TestCase):
                             "CS370_DASHBOARD_PORT": str(port)})
         self.assertEqual(result.returncode, 1)
         self.assertIn("in use", result.stderr)
+
+
+class _DeadThread:
+    def is_alive(self) -> bool:
+        return False
+
+
+class _AliveThread:
+    def is_alive(self) -> bool:
+        return True
+
+
+class SuperviseTests(unittest.TestCase):
+    """Unit tests on _supervise() directly (not a subprocess): a real
+    serve_forever() thread is slow and awkward to kill deliberately from
+    outside, so a fake with just is_alive() stands in for it."""
+
+    def test_exits_1_and_logs_if_the_serving_thread_dies(self):
+        stop = threading.Event()  # never set: only the dead thread should end the loop
+        code = dashboard_main._supervise(_DeadThread(), stop, pid=1, port=1)
+        self.assertEqual(code, 1)
+
+    def test_exits_0_on_stop_while_the_thread_is_still_alive(self):
+        stop = threading.Event()
+        stop.set()
+        code = dashboard_main._supervise(_AliveThread(), stop, pid=1, port=1)
+        self.assertEqual(code, 0)
 
 
 class RunningProcessTests(unittest.TestCase):
