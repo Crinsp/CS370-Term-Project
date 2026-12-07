@@ -64,6 +64,11 @@ class LoginGateTests(DashboardCase):
         resp = self.client.get("/", follow_redirects=False)
         self.assertEqual(resp.status_code, 302)
 
+    def test_non_ascii_password_is_a_plain_wrong_password_not_a_500(self):
+        resp = self.client.post("/login", data={"password": "wröng"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"Wrong password", resp.data)
+
     def test_correct_password_authenticates(self):
         resp = self.login()
         self.assertEqual(resp.status_code, 200)
@@ -184,6 +189,12 @@ class ProfileRoutesTests(DashboardCase):
     def test_create_without_csrf_token_is_rejected(self):
         self.login()
         resp = self.client.post("/profiles", data={"name": "gecko1", "text": MIN_OK})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_non_ascii_csrf_token_is_a_plain_400_not_a_500(self):
+        self.login()
+        resp = self.client.post("/profiles",
+                                 data={"name": "gecko1", "text": MIN_OK, "csrf_token": "töken"})
         self.assertEqual(resp.status_code, 400)
 
     def test_create_does_not_silently_overwrite_an_existing_profile(self):

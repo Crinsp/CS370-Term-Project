@@ -58,7 +58,11 @@ def check_password(addr: str, given: str, now: float | None = None) -> bool:
     attempt against addr either way the lockout above can see it; a
     correct password clears addr's record."""
     now = time.time() if now is None else now
-    ok = hmac.compare_digest(given, configured_password())
+    # compare_digest raises TypeError on a non-ASCII str (not just a
+    # mismatched type), so a non-ASCII attempt or a non-ASCII configured
+    # password would otherwise be an unhandled 500 instead of a normal
+    # "Wrong password" -- bytes have no such restriction.
+    ok = hmac.compare_digest(given.encode("utf-8"), configured_password().encode("utf-8"))
     with _attempts_lock:
         if ok:
             _attempts.pop(addr, None)

@@ -10,8 +10,7 @@
   <br><a href="{{ url_for('history_page') }}">History</a> still reflects what has actually been recorded.
 </div>
 {% else %}
-  {% for src, label, unit, field in [("dht", "Temperature / humidity", "", "dht"),
-                                      ("light", "Light", "lux", "light")] %}
+  {% for src, label in [("dht", "Temperature / humidity"), ("light", "Light")] %}
   {% set s = status.sources[src] %}
   <div class="card">
     <h2>

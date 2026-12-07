@@ -81,7 +81,11 @@ def create_app() -> Flask:
             token = secrets.token_urlsafe(32)
             session[CSRF_KEY] = token
         if request.method == "POST":
-            if not hmac.compare_digest(token, request.form.get("csrf_token", "")):
+            # .encode(): compare_digest raises TypeError (not just False)
+            # on a non-ASCII str, which would otherwise turn a non-ASCII
+            # csrf_token into a 500 instead of a plain 400.
+            given = request.form.get("csrf_token", "")
+            if not hmac.compare_digest(token.encode("utf-8"), given.encode("utf-8")):
                 abort(400)
         return None
 

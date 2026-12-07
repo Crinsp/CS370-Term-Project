@@ -26,6 +26,12 @@ Expected shape (proposed; confirm with whoever implements the hub side):
 A source's "value" fields are null when there is nothing to show (state
 "dead", or never sampled yet) -- a zero is a real reading, same convention
 as src/common/record.h.
+
+Note for whoever builds the hub side: this says nothing about a FAKE flag
+on status.json as a whole, only the per-source "fake" field -- if the hub
+itself ever runs on synthesized input, confirm with Gerritt (the hub
+owner) whether that needs a top-level flag here too, same as the store's
+segments label replayed data.
 """
 import json
 import math
@@ -34,6 +40,8 @@ import time
 
 SOURCES = ("dht", "light")
 STATES = ("live", "stale", "dead")
+
+UNEXPECTED_SHAPE = "status.json has an unexpected shape"
 
 # Which "value" fields each source carries (docs/design/01-architecture.md's
 # status.json shape).
@@ -93,20 +101,61 @@ def _finite_or_none(x) -> bool:
 
 def _check_source(name: str, value) -> None:
     if not isinstance(value, dict):
-        raise StatusUnavailable("status.json has an unexpected shape")
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
     if value.get("state") not in STATES:
-        raise StatusUnavailable("status.json has an unexpected shape")
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
     if not isinstance(value.get("suspect"), bool) or not isinstance(value.get("fake"), bool):
-        raise StatusUnavailable("status.json has an unexpected shape")
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
     age = value.get("age_s")
     if not _finite_or_none(age) or (age is not None and age < 0):
-        raise StatusUnavailable("status.json has an unexpected shape")
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
     v = value.get("value")
     if not isinstance(v, dict):
-        raise StatusUnavailable("status.json has an unexpected shape")
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
     for field in VALUE_FIELDS[name]:
         if not _finite_or_none(v.get(field)):
-            raise StatusUnavailable("status.json has an unexpected shape")
+            raise StatusUnavailable(UNEXPECTED_SHAPE)
+
+
+def _validate_content(data, now: float) -> dict:
+    """data is status.json already parsed from JSON. Returns
+    {"generated_at": ..., "sources": {...}} with any "live" claim past its
+    source's own freshness period downgraded to "stale". Raises
+    StatusUnavailable, never anything else, on any shape or freshness
+    problem in the content itself (as opposed to the file-level problems
+    read_status checks before calling this: missing, unreadable, stale
+    mtime, not valid JSON)."""
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
+    sources = data["sources"]
+    if sorted(sources) != sorted(SOURCES):
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
+
+    # generated_at is the hub's own claim of when it wrote this content, as
+    # opposed to the file's mtime (checked by read_status): a hub that keeps
+    # rewriting status.json with stale content inside would pass the mtime
+    # check but not this one.
+    generated_at = data.get("generated_at")
+    if isinstance(generated_at, bool) or not isinstance(generated_at, (int, float)) \
+            or not math.isfinite(generated_at):
+        raise StatusUnavailable(UNEXPECTED_SHAPE)
+    content_age = now - generated_at
+    if content_age > MAX_FILE_AGE_S:
+        raise StatusUnavailable(
+            f"status.json's content is {content_age:.0f}s old; the hub may be stuck")
+
+    for name in SOURCES:
+        _check_source(name, sources[name])
+
+    checked = {}
+    for name in SOURCES:
+        src = dict(sources[name])
+        age = src.get("age_s")
+        if src["state"] == "live" and (age is None or age > MAX_LIVE_AGE_S[name]):
+            src["state"] = "stale"
+        checked[name] = src
+
+    return {"generated_at": generated_at, "sources": checked}
 
 
 def read_status(path: str | None = None, now: float | None = None) -> dict:
@@ -129,9 +178,9 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
     except OSError as e:
         return {"ok": False, "reason": f"cannot read status.json: {e}"}
 
-    age = now - st.st_mtime
-    if age > MAX_FILE_AGE_S:
-        return {"ok": False, "reason": f"status.json is {age:.0f}s old; the hub may be down"}
+    file_age = now - st.st_mtime
+    if file_age > MAX_FILE_AGE_S:
+        return {"ok": False, "reason": f"status.json is {file_age:.0f}s old; the hub may be down"}
 
     try:
         with open(path, "rb") as f:
@@ -144,37 +193,9 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
     except ValueError:
         return {"ok": False, "reason": "status.json is not valid JSON"}
 
-    if not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
-        return {"ok": False, "reason": "status.json has an unexpected shape"}
-    sources = data["sources"]
-    if sorted(sources) != sorted(SOURCES):
-        return {"ok": False, "reason": "status.json has an unexpected shape"}
-
-    # generated_at is the hub's own claim of when it wrote this content, as
-    # opposed to the file's mtime (checked above): a hub that keeps
-    # rewriting status.json with stale content inside would pass the mtime
-    # check but not this one.
-    generated_at = data.get("generated_at")
-    if isinstance(generated_at, bool) or not isinstance(generated_at, (int, float)) \
-            or not math.isfinite(generated_at):
-        return {"ok": False, "reason": "status.json has an unexpected shape"}
-    content_age = now - generated_at
-    if content_age > MAX_FILE_AGE_S:
-        return {"ok": False,
-                "reason": f"status.json's content is {content_age:.0f}s old; the hub may be stuck"}
-
     try:
-        for name in SOURCES:
-            _check_source(name, sources[name])
+        content = _validate_content(data, now)
     except StatusUnavailable as e:
         return {"ok": False, "reason": str(e)}
 
-    checked = {}
-    for name in SOURCES:
-        src = dict(sources[name])
-        age = src.get("age_s")
-        if src["state"] == "live" and (age is None or age > MAX_LIVE_AGE_S[name]):
-            src["state"] = "stale"
-        checked[name] = src
-
-    return {"ok": True, "generated_at": generated_at, "sources": checked}
+    return {"ok": True, **content}

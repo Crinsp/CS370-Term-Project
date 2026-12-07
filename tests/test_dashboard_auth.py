@@ -57,6 +57,29 @@ class CheckPasswordTests(unittest.TestCase):
         self.assertGreater(auth.locked_out("1.2.3.4", now=now), 0)
         self.assertEqual(auth.locked_out("1.2.3.4", now=now + auth._LOCKOUT_S + 1), 0)
 
+    def test_non_ascii_attempt_fails_cleanly_instead_of_raising(self):
+        self.assertFalse(auth.check_password("1.2.3.4", "wröng"))
+
+    def test_non_ascii_attempt_still_counts_toward_lockout(self):
+        for _ in range(auth._MAX_ATTEMPTS):
+            auth.check_password("1.2.3.4", "wröng")
+        self.assertGreater(auth.locked_out("1.2.3.4"), 0)
+
+
+class NonAsciiConfiguredPasswordTests(unittest.TestCase):
+    def setUp(self):
+        self._patch = mock.patch.dict("os.environ", {"CS370_DASHBOARD_PASSWORD": "pâsswörd"},
+                                       clear=True)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        auth._attempts.clear()
+
+    def test_non_ascii_configured_password_can_be_matched(self):
+        self.assertTrue(auth.check_password("1.2.3.4", "pâsswörd"))
+
+    def test_wrong_ascii_attempt_against_non_ascii_password_fails_cleanly(self):
+        self.assertFalse(auth.check_password("1.2.3.4", "wrong"))
+
 
 if __name__ == "__main__":
     unittest.main()
