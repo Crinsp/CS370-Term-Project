@@ -1,0 +1,31 @@
+# systemd --user unit (systemctl --user enable --now); no User= because
+# user units already run as the user who owns the --user instance. Each
+# person installs from their own clone, not a shared /srv/cs370 release
+# (never edit that one directly, see CLAUDE.md), and not necessarily at
+# the same path -- @CS370_REPO@ below is a placeholder, substituted at
+# install time (same convention as systemd/cs370-durability.service):
+#   sed "s|@CS370_REPO@|$(pwd)|" systemd/cs370-dashboard.service \
+#     > ~/.config/systemd/user/cs370-dashboard.service
+#   systemctl --user daemon-reload
+#
+# CS370_DASHBOARD_PASSWORD must be set in the environment before starting
+# this unit (e.g. systemctl --user set-environment, or an EnvironmentFile=
+# you add yourself and keep out of git) -- the dashboard refuses to start
+# without it (dashboard/auth.py). It also needs @CS370_REPO@/build/
+# profilecheck already built (`make`), since the profile editor shells out
+# to it.
+[Unit]
+Description=cs370 dashboard (LAN-only web GUI, dashboard/README.md)
+
+[Service]
+Type=simple
+WorkingDirectory=@CS370_REPO@
+ExecStart=@CS370_REPO@/.venv/bin/python -m dashboard
+# No KillSignal= needed: systemd's default stop signal is SIGTERM, which
+# dashboard/__main__.py now catches to shut the server down cleanly and
+# exit 0 (CLAUDE.md: supervisable, clean exit codes).
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

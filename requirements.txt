@@ -1,1 +1,2 @@
 # Dependencies needed everywhere (PCs and the Pi). Add app libraries here.
+flask>=3.1,<4

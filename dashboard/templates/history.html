@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block title %}History - Koba Cage{% endblock %}
+{% block content %}
+<h1>History</h1>
+<div class="card">
+  <label>Metric:
+    <select id="metric">
+      <option value="rh">Humidity (%RH)</option>
+      <option value="temp">Temperature (&deg;C)</option>
+      <option value="lux">Light (lux)</option>
+    </select>
+  </label>
+  &nbsp;
+  <button type="button" data-days="1">Day</button>
+  <button type="button" data-days="7">Week</button>
+  <button type="button" data-days="30">Month</button>
+  <button type="button" data-days="365">Year</button>
+</div>
+<div class="card">
+  <svg id="chart" viewBox="0 0 900 320" preserveAspectRatio="none"></svg>
+  <p id="meta"></p>
+  <p id="problems" class="error"></p>
+</div>
+
+<script>
+// No external libraries: this must render fully offline (CLAUDE.md: the
+// device works with the network cable unplugged). Plain SVG, hand-drawn.
+const svg = document.getElementById("chart");
+const meta = document.getElementById("meta");
+const problemsEl = document.getElementById("problems");
+const metricSel = document.getElementById("metric");
+let days = 7;
+
+function svgEl(tag, attrs) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  return el;
+}
+
+function draw(body) {
+  svg.innerHTML = "";
+  const W = 900, H = 320, padL = 50, padR = 10, padT = 10, padB = 30;
+  const points = body.points || [];
+  const vals = [];
+  for (const p of points) {
+    if (p.min !== null) vals.push(p.min, p.max);
+  }
+  const yMin = vals.length ? Math.min(...vals) : 0;
+  const yMax = vals.length ? Math.max(...vals) : 1;
+  const yPad = (yMax - yMin) * 0.1 || 1;
+  const y0 = yMin - yPad, y1 = yMax + yPad;
+  const t0 = body.from, t1 = body.to;
+  const x = (t) => padL + (W - padL - padR) * (t - t0) / Math.max(1, (t1 - t0));
+  const y = (v) => padT + (H - padT - padB) * (1 - (v - y0) / Math.max(1e-9, (y1 - y0)));
+
+  // Gaps: time with no data at all -- shown as a shaded band, never interpolated.
+  for (const g of body.gaps || []) {
+    svg.appendChild(svgEl("rect", {
+      x: x(g.from), y: padT, width: Math.max(0, x(g.to) - x(g.from)), height: H - padT - padB,
+      fill: "#eee",
+    }));
+  }
+
+  // Connect consecutive, contiguous, non-null-mean points; break on a gap
+  // in time or a bucket with no good samples (CLAUDE.md: never show a
+  // dead/missing reading as if it were a real value).
+  let path = "";
+  let prevT = null;
+  for (const p of points) {
+    if (p.mean === null) { prevT = null; continue; }
+    const cmd = (prevT !== null && p.t - prevT === body.step_s) ? "L" : "M";
+    path += `${cmd}${x(p.t).toFixed(1)},${y(p.mean).toFixed(1)} `;
+    prevT = p.t;
+  }
+  if (path) {
+    svg.appendChild(svgEl("path", {
+      d: path.trim(), fill: "none", stroke: "#146c2e", "stroke-width": "2",
+    }));
+  }
+
+  // FAKE buckets drawn as orange dots on top, so synthesized data is
+  // never mistaken for a real reading (CLAUDE.md: label fake data
+  // wherever it appears).
+  for (const p of points) {
+    if (p.mean === null) continue;
+    svg.appendChild(svgEl("circle", {
+      cx: x(p.t), cy: y(p.mean), r: p.fake ? 4 : 2, fill: p.fake ? "#d98300" : "#146c2e",
+    }));
+  }
+
+  // Axis labels (just the range endpoints and y extremes -- enough to
+  // read the chart without a library).
+  svg.appendChild(svgEl("text", {x: padL, y: H - 8, "font-size": "11"})).textContent =
+    new Date(t0 * 1000).toLocaleString();
+  svg.appendChild(svgEl("text", {x: W - padR - 140, y: H - 8, "font-size": "11"})).textContent =
+    new Date(t1 * 1000).toLocaleString();
+  svg.appendChild(svgEl("text", {x: 2, y: padT + 10, "font-size": "11"})).textContent =
+    y1.toFixed(1);
+  svg.appendChild(svgEl("text", {x: 2, y: H - padB, "font-size": "11"})).textContent =
+    y0.toFixed(1);
+}
+
+function load() {
+  const metric = metricSel.value;
+  const to = Math.floor(Date.now() / 1000);
+  const from = to - days * 86400;
+  fetch(`/api/history?metric=${metric}&from=${from}&to=${to}`)
+    .then((r) => r.json().then((body) => [r.status, body]))
+    .then(([statusCode, body]) => {
+      if (statusCode !== 200) {
+        problemsEl.textContent = body.error || "request failed";
+        svg.innerHTML = "";
+        meta.textContent = "";
+        return;
+      }
+      draw(body);
+      const bits = [];
+      if (body.fake) bits.push("FAKE: includes synthesized data");
+      if (body.clamped_from) bits.push("start clamped to the 365-day retention window");
+      meta.textContent = bits.join(" — ") + " " + (body.clock_advisory || "");
+      problemsEl.textContent = (body.problems || []).join("; ");
+    })
+    .catch((e) => { problemsEl.textContent = String(e); });
+}
+
+metricSel.addEventListener("change", load);
+document.querySelectorAll("button[data-days]").forEach((b) => {
+  b.addEventListener("click", () => { days = parseInt(b.dataset.days, 10); load(); });
+});
+load();
+</script>
+{% endblock %}

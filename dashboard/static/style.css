@@ -1,0 +1,83 @@
+/* Minimal, dependency-free styling -- no CDN fonts/icons/frameworks: the
+   dashboard must render fully with the network cable unplugged. */
+body {
+  font-family: system-ui, sans-serif;
+  margin: 0;
+  background: #f5f5f5;
+  color: #1a1a1a;
+}
+nav {
+  background: #1a2b1a;
+  padding: 0.75rem 1rem;
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+}
+nav a {
+  color: #fff;
+  text-decoration: none;
+  font-weight: 600;
+}
+nav a:hover {
+  text-decoration: underline;
+}
+nav form {
+  margin-left: auto;
+}
+main {
+  max-width: 900px;
+  margin: 1.5rem auto;
+  padding: 0 1rem;
+}
+.card {
+  background: #fff;
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+  margin-bottom: 1rem;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+.banner-unavailable {
+  background: #fff3cd;
+  border: 1px solid #e0b000;
+  color: #6b5300;
+  padding: 0.75rem 1rem;
+  border-radius: 6px;
+  margin-bottom: 1rem;
+}
+.state-live { color: #146c2e; font-weight: 600; }
+.state-stale { color: #a06a00; font-weight: 600; }
+.state-dead { color: #a01c1c; font-weight: 600; }
+.badge-fake {
+  background: #a01c1c;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  margin-left: 0.4rem;
+}
+.badge-suspect {
+  background: #a06a00;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  margin-left: 0.4rem;
+}
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #eee; }
+.error { color: #a01c1c; font-weight: 600; }
+textarea { width: 100%; height: 14rem; font-family: monospace; }
+input[type=text], input[type=password] { padding: 0.4rem; width: 100%; max-width: 20rem; }
+button, input[type=submit] {
+  background: #1a2b1a;
+  color: #fff;
+  border: none;
+  padding: 0.5rem 1rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+button.secondary { background: #777; }
+button.danger { background: #a01c1c; }
+#chart { width: 100%; height: 320px; background: #fff; border-radius: 8px; }

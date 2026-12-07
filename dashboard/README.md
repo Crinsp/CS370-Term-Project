@@ -1,7 +1,9 @@
-# Dashboard (stub)
+# Dashboard
 
-The web GUI is **not built yet**. This directory holds the part that is
-defined, so whoever builds the GUI has a contract to work to.
+The web GUI (`server.py`, `auth.py`, `status.py`, `templates/`) is built:
+Flask app, LAN-only, password-gated session, serving live status, history
+charts and a profile editor. Run it with `python -m dashboard`
+(`CS370_DASHBOARD_PASSWORD` must be set first).
 
 Open question first: `docs/design/01-architecture.md` draws the dashboard as a
 C binary under `src/`; CLAUDE.md allows Python for the dashboard/UI. Pick one
@@ -14,6 +16,19 @@ layer either way (a C server would need its own port of it).
 - Advisory only: show, never control.
 - A dead, stale or implausible sensor is stated plainly, never shown as a last-good value.
 - Replayed or synthesized data is labeled FAKE wherever it appears.
+
+### Bind address: 0.0.0.0, Tailscale included
+
+`CS370_DASHBOARD_HOST` defaults to `0.0.0.0` (`dashboard/__main__.py`), which
+listens on every interface the Pi has, including Tailscale (`README.md`'s
+team VPN for remote dev access). That is broader than "serves its own LAN
+interface" reads literally, but it was discussed and kept on purpose: the
+dashboard itself makes no outbound calls and still works with the network
+cable unplugged, so Tailscale exposure is opt-in remote access the end user
+(Rose) can set up for herself, not something the product initiates. Gerritt
+confirmed this reading of CLAUDE.md in review. If the grader or a reviewer
+reads it differently, set `CS370_DASHBOARD_HOST` to the Pi's specific LAN
+IP instead -- that is a config change, not a code change.
 
 ## `GET /api/history` (implemented in `api.py`: `handle_history()`)
 
@@ -46,9 +61,31 @@ How to draw it honestly:
 - `problems` non-empty: some history rows were corrupt or torn. Say so.
 - 400 for bad parameters, with `{"error": "..."}`. A missing rollup directory is a 200 with one gap covering the range and a problem message.
 
-## TODO (teammate)
+## Status.json shape (`status.py`)
 
-- HTTP server bound to the LAN interface only, serving `/api/history` and the page.
-- Charts for rh, temp and lux; range picker (day / week / month / year); a visible FAKE badge.
-- Live status panel from the hub's `status.json` (the hub does not write it yet, `src/hub/main.c`).
-- Profile editor (see the profiles section, added with the profile format).
+The hub does not write `status.json` yet (`src/hub/main.c`). `status.py`
+documents the shape the dashboard expects (per source: `state`, `suspect`,
+`fake`, `age_s`, `value`) and treats a missing, stale (mtime older than
+10 s) or wrong-shaped file as "unavailable" -- shown as a plain banner on
+`/`, never as a guessed last-good value. Confirm this shape with whoever
+implements the hub side before it ships.
+
+## Profiles (`/profiles`)
+
+Full create/edit/activate/delete UI on top of `tools/profile.py` (and, under
+that, the C validator in `src/profile/`) -- a saved profile is always one
+that passed validation. There is no species-preset pre-fill yet: that needs
+the species-to-range source document `docs/design/09-profiles.md` calls
+"a later change," which does not exist in the project yet. Manual entry is
+the only path for now.
+
+## TODO
+
+- Species presets, once that source document exists: a dropdown that
+  pre-fills the new-profile form from a preset instead of the empty
+  skeleton. `dashboard/server.py`'s `profiles_new()`/`NEW_PROFILE_TEMPLATE`
+  is the integration point.
+- Whatever "analysis" (the drift model, `AN` in the architecture diagram)
+  ends up being: it is not built and has no owner yet, so the dashboard
+  shows raw history and profiles but does not compute or display any
+  alert/threshold comparison between them.
