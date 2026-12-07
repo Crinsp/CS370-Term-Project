@@ -83,16 +83,24 @@ static void finish_run_dir(int failures_before)
         perror("rmdir run dir");
 }
 
-/* Starts the hub with stderr in hub.log. A nonzero nofile caps the hub's
- * RLIMIT_NOFILE, to run it out of fds. */
+/* Starts the hub with stdin and stdout on /dev/null and stderr in hub.log. A
+ * nonzero nofile caps the hub's RLIMIT_NOFILE, to run it out of fds. */
 static pid_t start_hub_nofile(rlim_t nofile)
 {
     pid_t pid = fork();
 
     if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
         int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd < 0 || dup2(fd, STDERR_FILENO) < 0)
+        if (null < 0 || fd < 0 || dup2(null, STDIN_FILENO) < 0 ||
+            dup2(null, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
             _exit(127);
+        /* Issue #59: the hub holds only 0-2 and its own fds. An inherited
+         * stdin socket would show up in the issue #40 fd scan. */
+        if (null > STDERR_FILENO)
+            close(null);
+        if (fd > STDERR_FILENO)
+            close(fd);
         if (nofile) {
             struct rlimit rl = {nofile, nofile};
             if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
