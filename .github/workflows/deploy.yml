@@ -1,7 +1,8 @@
 name: Deploy to Pi
 
 # Only published releases deploy. Merging to main does NOT touch the Pi.
-# To redeploy an older version: Actions -> Deploy to Pi -> Run workflow, and pick its tag.
+# To redeploy an older version: Actions -> Deploy to Pi -> Run workflow, and pick
+# its TAG under "Use workflow from" (a branch is skipped, see the job's if:).
 on:
   release:
     types: [published]
@@ -14,8 +15,14 @@ concurrency:
 jobs:
   deploy:
     runs-on: [self-hosted, pi]
-    # Pre-releases don't deploy, so you can publish one without touching the Pi.
-    if: github.event_name != 'release' || !github.event.release.prerelease
+    # Only a tag ever deploys (issue #83): workflow_dispatch has no ref
+    # restriction of its own, and this job runs the checked-out tree's make
+    # and deploy.sh on the Pi, so a branch dispatch would deploy that
+    # branch. Pre-releases don't deploy either, so you can publish one
+    # without touching the Pi.
+    if: startsWith(github.ref, 'refs/tags/') && (github.event_name != 'release' || !github.event.release.prerelease)
+    # Settings -> Environments -> pi can require a reviewer before any deploy.
+    environment: pi
     steps:
       # On a release this checks out the release's tag, not the tip of main.
       - uses: actions/checkout@v4
