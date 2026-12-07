@@ -78,26 +78,36 @@ for old in "$unit_dir"/cs370-*.service; do
     echo "removed $name (no longer in the repo)"
 done
 
-# 3. Enable and restart.
+# 3. Enable and restart. A failure here does not stop the loop: rsync has
+# already replaced every binary, so stopping early would leave the units
+# after it running the old release's code (issue #86). Every unit is
+# attempted; failures are reported by the health check and fail the run.
 "${sysctl[@]}" daemon-reload || die "daemon-reload failed"
 declare -a restarts0=()
 for name in "${wanted[@]}"; do
-    "${sysctl[@]}" enable "$name" || die "$name: enable failed"
-    "${sysctl[@]}" restart "$name" || die "$name: restart failed"
-    n0="$("${sysctl[@]}" show -p NRestarts --value "$name")" \
-        || die "$name: reading NRestarts failed"
+    n0='?'
+    if ! "${sysctl[@]}" enable "$name"; then
+        echo "install-units: $name: enable failed" >&2
+    elif ! "${sysctl[@]}" restart "$name"; then
+        echo "install-units: $name: restart failed" >&2
+    elif ! n0="$("${sysctl[@]}" show -p NRestarts --value "$name")"; then
+        echo "install-units: $name: reading NRestarts failed" >&2
+        n0='?'
+    else
+        echo "restarted $name"
+    fi
     restarts0+=("$n0")
-    echo "restarted $name"
 done
 
-# 4. Health check.
+# 4. Health check. A unit whose enable/restart failed above has '?' as its
+# starting NRestarts and is always reported unhealthy.
 sleep "$settle"
 bad=0
 i=0
 for name in "${wanted[@]}"; do
     state="$("${sysctl[@]}" is-active "$name" || true)"
     n1="$("${sysctl[@]}" show -p NRestarts --value "$name" || echo '?')"
-    if [ "$state" != "active" ] || [ "$n1" != "${restarts0[$i]}" ]; then
+    if [ "${restarts0[$i]}" = '?' ] || [ "$state" != "active" ] || [ "$n1" != "${restarts0[$i]}" ]; then
         echo "UNHEALTHY $name: state=$state restarts ${restarts0[$i]}->$n1" >&2
         "${jctl[@]}" --user-unit="$name" -n 30 --no-pager >&2 || true
         bad=1
