@@ -15,6 +15,18 @@ TESTS   := $(BUILD)/test_crc32 $(BUILD)/test_record $(BUILD)/test_ipc \
 
 .PHONY: all test asan clean
 
+# Profile library (src/profile/): plain C with no IPC, so profilecheck is built
+# without the common sources (it also builds on a dev Mac, where the Python
+# tests need it). BINS/TESTS are extended here because `all` reads BINS below.
+PROFILE_SRCS := src/profile/profile.c
+PROFILE_HDRS := src/profile/profile.h
+BINS  += $(BUILD)/profilecheck
+TESTS += $(BUILD)/test_profile
+$(BUILD)/profilecheck: src/profile/main.c $(PROFILE_SRCS) $(PROFILE_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc/profile -o $@ $(filter %.c,$^) $(LDLIBS)
+$(BUILD)/test_profile: $(PROFILE_SRCS) $(PROFILE_HDRS)
+$(BUILD)/test_profile: CFLAGS += -Isrc/profile
+
 all: $(BINS)
 
 # Per-binary extra sources; the pattern rules below compile every .c prerequisite.
