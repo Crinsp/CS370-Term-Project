@@ -7,7 +7,7 @@
 {% if not status.ok %}
 <div class="banner-unavailable">
   <strong>Live status unavailable.</strong> {{ status.reason }}
-  <br>History below still reflects what has actually been recorded.
+  <br><a href="{{ url_for('history_page') }}">History</a> still reflects what has actually been recorded.
 </div>
 {% else %}
   {% for src, label, unit, field in [("dht", "Temperature / humidity", "", "dht"),

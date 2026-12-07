@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import tempfile
 import time
@@ -107,6 +108,89 @@ class ReadStatusTests(unittest.TestCase):
         result = st.read_status(path=self.path, now=now)
         self.assertTrue(result["ok"])
         self.assertEqual(result["sources"]["light"]["state"], "stale")
+
+    def test_nan_age_s_is_rejected_not_treated_as_fresh(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["dht"]["age_s"] = math.nan
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+        self.assertIn("unexpected shape", result["reason"])
+
+    def test_bool_age_s_is_rejected(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["dht"]["age_s"] = True
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+
+    def test_negative_age_s_is_rejected(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["dht"]["age_s"] = -1.0
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+
+    def test_non_numeric_value_field_is_rejected_not_a_500(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["dht"]["value"]["temp_c"] = "x"
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+        self.assertIn("unexpected shape", result["reason"])
+
+    def test_bool_value_field_is_rejected(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["light"]["value"]["lux"] = True
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+
+    def test_nan_value_field_is_rejected(self):
+        now = time.time()
+        body = good_status(now)
+        body["sources"]["light"]["value"]["lux"] = math.nan
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+
+    def test_missing_generated_at_is_rejected(self):
+        now = time.time()
+        body = good_status(now)
+        del body["generated_at"]
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+        self.assertIn("unexpected shape", result["reason"])
+
+    def test_bool_generated_at_is_rejected(self):
+        now = time.time()
+        body = good_status(now)
+        body["generated_at"] = True
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+
+    def test_nan_generated_at_is_rejected(self):
+        now = time.time()
+        body = good_status(now)
+        body["generated_at"] = math.nan
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+
+    def test_stale_generated_at_is_unavailable_even_with_fresh_mtime(self):
+        now = time.time()
+        body = good_status(now - st.MAX_FILE_AGE_S - 1)  # old content, written just now
+        self.write(body)
+        result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+        self.assertIn("content", result["reason"])
 
 
 if __name__ == "__main__":

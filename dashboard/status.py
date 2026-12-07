@@ -28,11 +28,20 @@ A source's "value" fields are null when there is nothing to show (state
 as src/common/record.h.
 """
 import json
+import math
 import os
 import time
 
 SOURCES = ("dht", "light")
 STATES = ("live", "stale", "dead")
+
+# Which "value" fields each source carries (docs/design/01-architecture.md's
+# status.json shape).
+VALUE_FIELDS = {"dht": ("temp_c", "rh"), "light": ("lux",)}
+
+# status.json is replaced whole every second (never appended to), so this is
+# generous headroom, not a running total.
+STATUS_JSON_MAX_BYTES = 64 * 1024
 
 # How old status.json's own mtime may be before the whole panel is shown as
 # unavailable, regardless of what the file's "state" fields claim -- this is
@@ -69,7 +78,20 @@ def run_dir() -> str | None:
     return None
 
 
-def _check_source(value) -> None:
+def _finite_or_none(x) -> bool:
+    """True for None, or a real, finite, non-bool number. json.loads accepts
+    NaN/Infinity and bool is an int subclass, so both need excluding by
+    hand -- a NaN age_s would otherwise pass "age > limit" as False and a
+    live-but-NaN-aged source would stay live (the stale-shown-as-current
+    bug this module exists to prevent)."""
+    if x is None:
+        return True
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return False
+    return math.isfinite(x)
+
+
+def _check_source(name: str, value) -> None:
     if not isinstance(value, dict):
         raise StatusUnavailable("status.json has an unexpected shape")
     if value.get("state") not in STATES:
@@ -77,10 +99,14 @@ def _check_source(value) -> None:
     if not isinstance(value.get("suspect"), bool) or not isinstance(value.get("fake"), bool):
         raise StatusUnavailable("status.json has an unexpected shape")
     age = value.get("age_s")
-    if age is not None and not isinstance(age, (int, float)):
+    if not _finite_or_none(age) or (age is not None and age < 0):
         raise StatusUnavailable("status.json has an unexpected shape")
-    if not isinstance(value.get("value"), dict):
+    v = value.get("value")
+    if not isinstance(v, dict):
         raise StatusUnavailable("status.json has an unexpected shape")
+    for field in VALUE_FIELDS[name]:
+        if not _finite_or_none(v.get(field)):
+            raise StatusUnavailable("status.json has an unexpected shape")
 
 
 def read_status(path: str | None = None, now: float | None = None) -> dict:
@@ -109,7 +135,7 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
 
     try:
         with open(path, "rb") as f:
-            raw = f.read(64 * 1024)
+            raw = f.read(STATUS_JSON_MAX_BYTES)
     except OSError as e:
         return {"ok": False, "reason": f"cannot read status.json: {e}"}
 
@@ -123,9 +149,23 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
     sources = data["sources"]
     if sorted(sources) != sorted(SOURCES):
         return {"ok": False, "reason": "status.json has an unexpected shape"}
+
+    # generated_at is the hub's own claim of when it wrote this content, as
+    # opposed to the file's mtime (checked above): a hub that keeps
+    # rewriting status.json with stale content inside would pass the mtime
+    # check but not this one.
+    generated_at = data.get("generated_at")
+    if isinstance(generated_at, bool) or not isinstance(generated_at, (int, float)) \
+            or not math.isfinite(generated_at):
+        return {"ok": False, "reason": "status.json has an unexpected shape"}
+    content_age = now - generated_at
+    if content_age > MAX_FILE_AGE_S:
+        return {"ok": False,
+                "reason": f"status.json's content is {content_age:.0f}s old; the hub may be stuck"}
+
     try:
         for name in SOURCES:
-            _check_source(sources[name])
+            _check_source(name, sources[name])
     except StatusUnavailable as e:
         return {"ok": False, "reason": str(e)}
 
@@ -137,4 +177,4 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
             src["state"] = "stale"
         checked[name] = src
 
-    return {"ok": True, "generated_at": data.get("generated_at"), "sources": checked}
+    return {"ok": True, "generated_at": generated_at, "sources": checked}

@@ -9,16 +9,20 @@ not come up wide open on the LAN.
 """
 import hmac
 import os
+import threading
 import time
 
 SESSION_KEY = "authed"
 
 # Failed attempts per client address: short, in-memory lockout. Resets on
 # restart -- this is a LAN advisory device, not an account system, so that
-# trade-off is fine and avoids needing any storage for it.
+# trade-off is fine and avoids needing any storage for it. The server runs
+# threaded=True, so both the dict and its lock are shared across request
+# threads.
 _MAX_ATTEMPTS = 5
 _LOCKOUT_S = 30.0
 _attempts: dict[str, list[float]] = {}
+_attempts_lock = threading.Lock()
 
 
 class ConfigError(Exception):
@@ -38,8 +42,12 @@ def configured_password() -> str:
 def locked_out(addr: str, now: float | None = None) -> float:
     """Seconds remaining in addr's lockout, or 0 if it may try now."""
     now = time.time() if now is None else now
-    hits = [t for t in _attempts.get(addr, []) if now - t < _LOCKOUT_S]
-    _attempts[addr] = hits
+    with _attempts_lock:
+        hits = [t for t in _attempts.get(addr, []) if now - t < _LOCKOUT_S]
+        if hits:
+            _attempts[addr] = hits
+        else:
+            _attempts.pop(addr, None)
     if len(hits) < _MAX_ATTEMPTS:
         return 0.0
     return max(0.0, _LOCKOUT_S - (now - hits[0]))
@@ -51,8 +59,9 @@ def check_password(addr: str, given: str, now: float | None = None) -> bool:
     correct password clears addr's record."""
     now = time.time() if now is None else now
     ok = hmac.compare_digest(given, configured_password())
-    if ok:
-        _attempts.pop(addr, None)
-    else:
-        _attempts.setdefault(addr, []).append(now)
+    with _attempts_lock:
+        if ok:
+            _attempts.pop(addr, None)
+        else:
+            _attempts.setdefault(addr, []).append(now)
     return ok

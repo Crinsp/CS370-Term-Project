@@ -36,6 +36,7 @@ from dashboard.auth import ConfigError
 from dashboard.server import create_app
 
 HEARTBEAT_S = 30.0  # CLAUDE.md: heartbeat within 60s
+SERVE_POLL_S = 0.5  # how often serve_forever() wakes to check for shutdown()
 
 
 def _heartbeat(pid: int, port: int) -> None:
@@ -48,17 +49,32 @@ def main() -> int:
     except ConfigError as e:
         print(f"dashboard: {e}", file=sys.stderr)
         return 1
-    host = os.environ.get("CS370_DASHBOARD_HOST", "0.0.0.0")
-    port = int(os.environ.get("CS370_DASHBOARD_PORT", "8080"))
 
-    server = make_server(host, port, app, threaded=True)
+    host = os.environ.get("CS370_DASHBOARD_HOST", "0.0.0.0")
+    port_s = os.environ.get("CS370_DASHBOARD_PORT", "8080")
+    try:
+        port = int(port_s)
+    except ValueError:
+        print(f"dashboard: CS370_DASHBOARD_PORT={port_s!r} is not an integer", file=sys.stderr)
+        return 1
+
+    try:
+        # werkzeug's own BaseWSGIServer already catches a bind failure
+        # (port in use, bad host, permission denied) and exits 1 with its
+        # own message -- this is a second net around that, since relying on
+        # a dependency's internal behavior to satisfy CLAUDE.md's "every
+        # syscall's error path handled and logged" would be fragile.
+        server = make_server(host, port, app, threaded=True)
+    except OSError as e:
+        print(f"dashboard: cannot bind {host}:{port}: {e}", file=sys.stderr)
+        return 1
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGUSR1, lambda *_: _heartbeat(os.getpid(), port))
 
-    serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5},
-                                daemon=True)
+    serving = threading.Thread(target=server.serve_forever,
+                                kwargs={"poll_interval": SERVE_POLL_S}, daemon=True)
     serving.start()
 
     _heartbeat(os.getpid(), port)

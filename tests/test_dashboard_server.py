@@ -87,6 +87,18 @@ class LoginGateTests(DashboardCase):
         resp = self.client.post("/login", data={"password": "testpass"})
         self.assertIn(b"Too many attempts", resp.data)
 
+    def test_lockout_expires_through_the_http_layer(self):
+        with mock.patch("dashboard.auth.time.time") as mock_time:
+            mock_time.return_value = 1_000_000.0
+            for _ in range(auth._MAX_ATTEMPTS):
+                self.client.post("/login", data={"password": "nope"})
+            resp = self.client.post("/login", data={"password": "testpass"})
+            self.assertIn(b"Too many attempts", resp.data)
+
+            mock_time.return_value = 1_000_000.0 + auth._LOCKOUT_S + 1
+            resp = self.client.post("/login", data={"password": "testpass"})
+            self.assertEqual(resp.status_code, 302)
+
     def test_logout_requires_login_again(self):
         self.login()
         self.client.post("/logout", data={"csrf_token": self.csrf()})
@@ -173,6 +185,18 @@ class ProfileRoutesTests(DashboardCase):
         self.login()
         resp = self.client.post("/profiles", data={"name": "gecko1", "text": MIN_OK})
         self.assertEqual(resp.status_code, 400)
+
+    def test_create_does_not_silently_overwrite_an_existing_profile(self):
+        self.login()
+        self.client.post("/profiles",
+                          data={"name": "gecko1", "text": MIN_OK, "csrf_token": self.csrf()})
+        other = MIN_OK.replace("target_rh_min=40", "target_rh_min=20")
+        resp = self.client.post("/profiles",
+                                 data={"name": "gecko1", "text": other, "csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"already exists", resp.data)
+        resp = self.client.get("/profiles/gecko1/edit")
+        self.assertIn(b"target_rh_min=40", resp.data)
 
     def test_edit_nonexistent_profile_is_404(self):
         self.login()

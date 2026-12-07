@@ -87,6 +87,11 @@ def create_app() -> Flask:
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
+        # No CSRF token here on purpose: there is no session yet to hold
+        # one, and a login CSRF (forcing a visitor into the attacker's
+        # already-known shared password) gains an attacker nothing they
+        # didn't already have. The per-session token below covers the
+        # state-changing routes that matter.
         error = None
         if request.method == "POST":
             wait = auth.locked_out(request.remote_addr or "unknown")
@@ -144,6 +149,10 @@ def create_app() -> Flask:
     def profiles_create():
         name = request.form.get("name", "")
         text = request.form.get("text", "")
+        if name in pf.list_profiles(profiles_dir()):
+            return render_template("profile_form.html", name=name, text=text, is_new=True,
+                                    error=f"A profile named {name!r} already exists. "
+                                          f"Edit it instead of creating a new one."), 400
         try:
             pf.save(profiles_dir(), name, text)
         except pf.ProfileError as e:
