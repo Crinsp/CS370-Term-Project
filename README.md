@@ -64,7 +64,7 @@ code on a branch  ──push──▶ Pull Request
    - Pre-releases don't deploy.
    - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older tag.
 
-Deploys run on the Pi's self-hosted runner (`.github/workflows/deploy.yml`). The workflow syncs the release into `/srv/cs370` and then runs `deploy.sh`. The deployed version is in `/srv/cs370/VERSION`. Watch it in the **Actions** tab.
+Deploys run on the Pi's self-hosted runner (`.github/workflows/deploy.yml`). The workflow builds the C core with `make` (a build failure stops the deploy before the Pi is touched), syncs the release into `/srv/cs370`, and runs `deploy.sh`. That script installs, enables, restarts and health-checks every service (see "Services" below), so the device is in use as soon as the run goes green. The deployed version is in `/srv/cs370/VERSION`. Watch it in the **Actions** tab. If a service fails its health check the run goes red and shows that service's log.
 
 ## Developing on your PC
 
@@ -131,27 +131,16 @@ If the SD card dies, nothing on the Pi needs saving except your own `~/.claude/p
    `setup-pi.sh` installs the packages, enables I2C, creates `/srv/cs370`, enables lingering, joins Tailscale (it prints a login link), and re-registers the `pi` Actions runner in place of the old one.
 3. Reboot, then redeploy: Actions → **Deploy to Pi** → Run workflow → pick the latest release tag. Or publish a new release.
 
-The new install has new SSH host keys, so on your PC run `ssh-keygen -R piewing` (and the same for its IP) before reconnecting.
+The new install has new SSH host keys, so on your PC run `ssh-keygen -R piewing` (and the same for its IP) before reconnecting. If Tailscale still has the old machine, the new one joins as `piewing-1`: remove the old one in the Tailscale admin console and rename the new one to `piewing`.
 
-## Running the app as a service
+## Services
 
-`deploy.sh` restarts a systemd **user** service named `cs370.service` if one is installed (lingering is already enabled for the `gerritt` user). Once there's a long-running app, install it on the Pi:
+Every published release installs, enables, restarts and health-checks each unit in `systemd/` that has the line `# cs370-deploy: user` (`scripts/install-units.sh`). Today that covers the hub, store, rollup, both sensord units and the dashboard. They are systemd **user** units for `gerritt`, and lingering keeps them running after a reboot with nobody logged in. Check them with `systemctl --user list-units 'cs370*'`. `cs370-durability.service` has no marker and is never deployed, because it force-reboots the Pi.
 
-```
-mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/cs370.service <<'EOF'
-[Unit]
-Description=CS370 app
+**Adding a service** (for example the supervisor once it's real): add `systemd/cs370-<name>.service` with the marker line, `@CS370_REPO@` for the release directory and `@CS370_VENV@` for the Python venv, and `Restart=on-failure`. If it's a C program, add it to `BINS` in the Makefile. The next release builds, installs and health-checks it. Removing the file uninstalls the unit on the next release.
 
-[Service]
-WorkingDirectory=/srv/cs370
-ExecStart=%h/.local/share/cs370/venv/bin/python -m <your_app_module>
-Restart=on-failure
+**Testing hardware from your own checkout** while the release is running: `systemctl --user stop cs370-sensord-dht` (or whichever unit holds the sensor), test, then `systemctl --user start` it again. Don't install same-named units from your clone, because the next release overwrites them.
 
-[Install]
-WantedBy=default.target
-EOF
-systemctl --user daemon-reload && systemctl --user enable --now cs370.service
-```
+### Dashboard password
 
-Note: a service that reads the sensors may hold the DHT11, so stop it (`systemctl --user stop cs370`) before testing hardware from your own checkout.
+The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it: edit that file, then `systemctl --user restart cs370-dashboard`. The dashboard is at `http://<pi-address>:8080`.
