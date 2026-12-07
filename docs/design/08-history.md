@@ -46,9 +46,26 @@ Two independent limits, both run at daemon start and at each UTC day change (`ro
 
 Worst case on the card: the raw store's 14 days (about 100 MB) plus 128 MiB. The clock caveat from page 3 applies: a Pi with a wrong clock can delete early or late until it steps, but the size cap holds regardless.
 
+## The daemon (`src/rollup/main.c`)
+
+One single-threaded process, supervised like the others: heartbeat at start and every 30 s (`rollup alive records=... rows=... state=ok|enospc|failed`), SIGUSR1 prints one now, SIGTERM/SIGINT exit 0, exit 1 on a startup, poll, clock or final cursor-save failure. It reads `seg-*.cs370` read-only every `CS370_ROLLUP_SCAN_MS` (2000 ms), runs each record through `cs370_record_valid()` (invalid ones are counted and the first few logged), and folds the rest into the open minute.
+
+- A minute is written when a record from another minute arrives, or after `CS370_ROLLUP_IDLE_S` (90 s) with no records, so the last minute before the sensors stop still appears.
+- Records stamped before 2025-01-01 came from a Pi whose clock was not set yet. They are counted as `unclocked` and left out (a gap, not a 1970 file), and retention does not run while the clock is like that, so a 1970 clock can never make every real file look like it is from the future.
+- Disk full or any write error: the daemon stops writing for good (`state=enospc` or `failed`), as the store does, and keeps running so the supervisor sees it alive. The cursor is not advanced past anything it could not write.
+- Settings (also what the tests use): `CS370_DATA_DIR`, `CS370_ROLLUP_DAYS` (365), `CS370_ROLLUP_MAX_BYTES` (128 MiB), `CS370_ROLLUP_SCAN_MS`, `CS370_ROLLUP_IDLE_S`.
+- Unit: `systemd/cs370-rollup.service`, installed per user like the store's.
+
 ## Restart and crashes
 
-`rollup/cursor` holds `<boot_id> <index> <offset>`: the first store record not yet folded into a written row. It is saved durably (temp file, fsync, rename, fsync of the directory) after each batch of rows is written and synced. A crash between those two steps repeats one minute on restart; readers drop duplicates on `(minute_s, metric)`, later copy wins. If the cursor's segment was already deleted by the store's 14-day retention (the rollup was down longer than that), the daemon logs `rollup gap` and continues from the oldest segment that exists; the missing time shows as a gap.
+`rollup/cursor` holds `<boot_id> <index> <offset>`: the first record of the minute still being built, or the next record to read when no minute is open. It is saved durably (temp file, fsync, rename, fsync of the directory) after rows are written and synced. A restart re-reads that minute in full, so a minute that spans a restart (or a segment rotation) is never half-summarised. For the same reason a stop signal does not write the open minute: the next start rebuilds it complete. If the daemon dies after writing a row but before saving the cursor, that minute is written again on restart; readers drop duplicates on `(minute_s, metric)`, later copy wins.
+
+Things that go wrong, and what happens:
+
+- The cursor's segment was already deleted by the store's 14-day retention (the rollup was down longer): `rollup gap: seg-B-I.cs370 is gone` is logged, the `gaps` counter goes up, and it continues from the next segment that exists. The missing time shows as a gap in the history.
+- The cursor file is unreadable or misaligned: logged, and the daemon starts from the oldest segment. That only re-derives rows the reader already deduplicates; exiting instead would crash-loop under a supervisor.
+- A segment with a bad header is skipped when a newer one exists, and logged once (not every scan) when it is the newest.
+- A segment is treated as finished only when a later one already exists and the current one then reads empty; the store closes a segment completely before opening the next, so no record is skipped at a rotation.
 
 ## Reading
 

@@ -1,0 +1,20 @@
+# systemd --user unit (systemctl --user enable --now); no User= because
+# user units already run as the user who owns the --user instance. Each
+# person installs from their own clone, not a shared /srv/cs370 release
+# (never edit that one directly, see CLAUDE.md), and not necessarily at
+# the same path -- @CS370_REPO@ below is a placeholder, substituted at
+# install time (same convention as systemd/cs370-durability.service):
+#   sed "s|@CS370_REPO@|$(pwd)|" systemd/cs370-rollup.service \
+#     > ~/.config/systemd/user/cs370-rollup.service
+#   systemctl --user daemon-reload
+[Unit]
+Description=cs370 rollup (365-day history, docs/design/08-history.md)
+
+[Service]
+Type=simple
+ExecStart=@CS370_REPO@/build/rollup
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
