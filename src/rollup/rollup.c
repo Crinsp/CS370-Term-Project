@@ -288,11 +288,15 @@ int rollup_append(const char *dir, const struct rollup_row *rows, size_t n)
         fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
     }
     if (fd < 0) {
-        fprintf(stderr, "rollup: open %s: %s\n", path, strerror(errno));
+        e = errno;
+        fprintf(stderr, "rollup: open %s: %s\n", path, strerror(e));
+        errno = e; /* callers tell ENOSPC from other failures */
         return -1;
     }
     if (fstat(fd, &st) != 0) {
-        fprintf(stderr, "rollup: fstat %s: %s\n", path, strerror(errno));
+        e = errno;
+        fprintf(stderr, "rollup: fstat %s: %s\n", path, strerror(e));
+        errno = e;
         goto fail;
     }
     start = st.st_size;
@@ -301,7 +305,9 @@ int rollup_append(const char *dir, const struct rollup_row *rows, size_t n)
         fprintf(stderr, "rollup: %s has a torn tail, truncating %lld bytes\n", path,
                 (long long)(start - whole));
         if (ftruncate(fd, whole) != 0) {
-            fprintf(stderr, "rollup: ftruncate %s: %s\n", path, strerror(errno));
+            e = errno;
+            fprintf(stderr, "rollup: ftruncate %s: %s\n", path, strerror(e));
+            errno = e;
             goto fail;
         }
         start = whole;
@@ -315,7 +321,9 @@ int rollup_append(const char *dir, const struct rollup_row *rows, size_t n)
         goto fail;
     }
     if (fdatasync(fd) != 0) {
-        fprintf(stderr, "rollup: fdatasync %s: %s\n", path, strerror(errno));
+        e = errno;
+        fprintf(stderr, "rollup: fdatasync %s: %s\n", path, strerror(e));
+        errno = e;
         goto fail;
     }
     if (close(fd) != 0) {

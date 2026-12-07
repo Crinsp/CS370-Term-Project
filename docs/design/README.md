@@ -18,3 +18,4 @@ Items marked **[Pi: unverified]** still need real evidence from the Pi. Items ma
 6. [Evaluation plan](06-evaluation.md)
 7. [Ownership map and AI-use plan](07-ownership-ai.md)
 8. [Long-term history](08-history.md): 365-day rollup, format, bounds, reader (added after the snapshot)
+9. [Profiles](09-profiles.md): tank and room settings the sensors cannot measure, the C validator, how the GUI saves them (added after the snapshot)
