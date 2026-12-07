@@ -17,3 +17,4 @@ Items marked **[Pi: unverified]** still need real evidence from the Pi. Items ma
 5. [Constraints and substitutions](05-constraints.md), with the Pi evidence for both sensors
 6. [Evaluation plan](06-evaluation.md)
 7. [Ownership map and AI-use plan](07-ownership-ai.md)
+8. [Long-term history](08-history.md): 365-day rollup, format, bounds, reader (added after the snapshot)
