@@ -89,6 +89,20 @@ def create_app() -> Flask:
                 abort(400)
         return None
 
+    @app.after_request
+    def security_headers(resp):
+        # Issue #85. The device is LAN-only, but the user's browser is on
+        # the internet: a page she visits could load a dashboard page in an
+        # invisible iframe and steer her clicks (Delete/Activate). Forbid
+        # framing (old and new header), MIME sniffing, and leaking our
+        # URLs in Referer. A full default-src CSP is deferred: history.html
+        # still has an inline <script>.
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "same-origin"
+        return resp
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         # No CSRF token here on purpose: there is no session yet to hold
