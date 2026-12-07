@@ -6,19 +6,25 @@ set -euo pipefail
 # Kept outside /srv/cs370 because the deploy rsync --delete would wipe it.
 VENV="$HOME/.local/share/cs370/venv"
 
+# VERSION names the last release that passed its health check; it is only
+# written once install-units.sh succeeds (issue #87). If anything below
+# fails, VERSION.failed names the release now on disk that did not come up
+# healthy. deploy.yml's rsync excludes both files so they survive the sync.
+TAG="${GITHUB_REF_NAME:-unknown}"
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "$TAG" > VERSION.failed; fi' EXIT
+
 ./scripts/setup-venv.sh "$VENV"
 
-# Check the code imports cleanly. This doesn't touch the GPIO pins, so it won't
-# clash with anyone testing on the hardware.
+# Check the code imports cleanly. This import doesn't touch the GPIO pins,
+# but install-units.sh below DOES restart cs370-sensord-dht/-light, so a
+# release will restart a sensor unit someone stopped to test by hand from
+# ~/dev/<name> (README "Testing hardware"; issue #88).
 "$VENV/bin/python" -c "import sensors.hardware"
 
 # The runner is a system service, so its environment has no
 # XDG_RUNTIME_DIR; systemctl --user needs it to find the user manager
 # (lingering keeps that manager running with nobody logged in).
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-
-# Label what is on disk now, before anything below can fail.
-echo "${GITHUB_REF_NAME:-unknown}" > VERSION
 
 # Dashboard secrets live outside /srv/cs370 (rsync --delete) and out of git.
 # Generated once on first deploy, never overwritten, never printed (the
@@ -39,4 +45,7 @@ fi
 # opts in with "# cs370-deploy: user". Fails the deploy if any is unhealthy.
 ./scripts/install-units.sh "$(pwd)" "$VENV"
 
-echo "Deployed ${GITHUB_REF_NAME:-unknown} (${GITHUB_SHA:-unknown}) at $(date)"
+echo "$TAG" > VERSION
+rm -f VERSION.failed
+
+echo "Deployed $TAG (${GITHUB_SHA:-unknown}) at $(date)"
