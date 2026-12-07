@@ -25,11 +25,12 @@
  * set: ENOENT if no device matched, ENAMETOOLONG if the path would not
  * fit dir, or whatever opendir()/readdir() set if base_dir itself could
  * not be read or a mid-scan error interrupted the search. The caller
- * decides what any of these means (a missing device at startup is fatal;
+ * decides what any of these means (sensord treats a missing device as
+ * MISSING samples and retries the search with backoff, issue #81;
  * nothing here is logged).
  *
- * Called once, at startup: the caller keeps reading the directory this
- * returns for as long as it runs. If the device were ever renumbered
+ * Called until it first succeeds: the caller then keeps reading the
+ * directory this returns for as long as it runs. If the device were ever renumbered
  * (e.g. unplugged and replugged under a new iio:deviceN), reads against
  * the stale path would simply start failing -- becoming MISSING records,
  * same as any other read failure -- rather than sensord noticing and
