@@ -11,7 +11,7 @@ BINS    := $(BUILD)/sensord $(BUILD)/hub $(BUILD)/store $(BUILD)/supervisor
 TESTS   := $(BUILD)/test_crc32 $(BUILD)/test_record $(BUILD)/test_ipc \
            $(BUILD)/test_hub_queue $(BUILD)/test_hub $(BUILD)/test_seglog \
            $(BUILD)/test_store $(BUILD)/test_sensord $(BUILD)/test_dht_iio \
-           $(BUILD)/test_light_i2c
+           $(BUILD)/test_light_i2c $(BUILD)/test_rollup
 
 .PHONY: all test asan clean
 
@@ -31,6 +31,13 @@ $(BUILD)/test_hub: CFLAGS += -DHUB_BIN='"$(BUILD)/hub"'
 $(BUILD)/store: src/store/seglog.c src/store/seglog.h
 $(BUILD)/test_seglog: src/store/seglog.c src/store/seglog.h
 $(BUILD)/test_seglog: CFLAGS += -Isrc/store
+# Rollup sources besides main.c, shared by the daemon and its tests. It only
+# includes the store's seglog.h (segment header layout); it never links seglog.c.
+ROLLUP_SRCS := src/rollup/rollup.c
+ROLLUP_HDRS := src/rollup/rollup.h src/store/seglog.h
+$(BUILD)/test_rollup: $(ROLLUP_SRCS) $(ROLLUP_HDRS)
+$(BUILD)/test_rollup: CFLAGS += -Isrc/rollup -Isrc/store
+$(BUILD)/test_rollup: LDLIBS += -lm
 # test_store runs the real store binary.
 $(BUILD)/test_store: src/store/seglog.h $(BUILD)/store
 $(BUILD)/test_store: CFLAGS += -Isrc/store -DSTORE_BIN='"$(BUILD)/store"'
