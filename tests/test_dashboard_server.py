@@ -116,6 +116,50 @@ class LoginGateTests(DashboardCase):
         self.assertEqual(resp.status_code, 400)
 
 
+class HostAllowListTests(DashboardCase):
+    """Issue #93: refuse a Host header that could come from DNS rebinding."""
+
+    def get(self, path, host):
+        return self.client.get(path, headers={"Host": host}, follow_redirects=False)
+
+    def test_foreign_hostname_is_refused_everywhere(self):
+        for path in ("/", "/login", "/static/style.css"):
+            self.assertEqual(self.get(path, "evil.example").status_code, 400, path)
+            self.assertEqual(self.get(path, "evil.example:8080").status_code, 400, path)
+
+    def test_refused_even_with_a_valid_session(self):
+        self.login()
+        self.assertEqual(self.get("/", "evil.example").status_code, 400)
+
+    def test_ip_literals_are_allowed(self):
+        for host in ("192.168.1.5:8080", "192.168.1.5", "100.101.102.103:8080",
+                     "[::1]:8080", "[fe80::1]"):
+            self.assertEqual(self.get("/login", host).status_code, 200, host)
+
+    def test_this_machines_names_are_allowed(self):
+        with mock.patch("dashboard.server.socket.gethostname", return_value="PiEwing"):
+            client = create_app().test_client()
+        for host in ("piewing", "PIEWING:8080", "piewing.local", "piewing.local.:8080",
+                     "localhost:8080"):
+            resp = client.get("/login", headers={"Host": host})
+            self.assertEqual(resp.status_code, 200, host)
+
+    def test_tailscale_magicdns_names_are_allowed(self):
+        self.assertEqual(self.get("/login", "piewing.tail1234.ts.net").status_code, 200)
+
+    def test_ts_net_lookalike_is_refused(self):
+        self.assertEqual(self.get("/login", "piewing.tail1234.ts.net.evil.example").status_code,
+                         400)
+        self.assertEqual(self.get("/login", "evilts.net").status_code, 400)
+
+    def test_extra_names_from_the_environment(self):
+        with mock.patch.dict(os.environ, {"CS370_DASHBOARD_HOSTS": " gecko.home , Other.LAN "}):
+            client = create_app().test_client()
+        for host in ("gecko.home", "other.lan:8080"):
+            self.assertEqual(client.get("/login", headers={"Host": host}).status_code, 200, host)
+        self.assertEqual(client.get("/login", headers={"Host": "evil.example"}).status_code, 400)
+
+
 class IndexPageTests(DashboardCase):
     def test_shows_unavailable_banner_with_no_status_json(self):
         self.login()

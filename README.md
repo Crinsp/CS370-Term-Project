@@ -144,4 +144,4 @@ Every published release installs, enables, restarts and health-checks each unit 
 
 ### Dashboard password
 
-The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it: edit that file, then `systemctl --user restart cs370-dashboard`. The dashboard is at `http://<pi-address>:8080`.
+The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it: edit that file, then `systemctl --user restart cs370-dashboard`. The dashboard is at `http://<pi-address>:8080`. It answers to the Pi's IP addresses, its hostname, `<hostname>.local` and its Tailscale `*.ts.net` name. Any other `Host` gets a 400, which blocks DNS rebinding (#93). To reach it under another name, add `CS370_DASHBOARD_HOSTS=name1,name2` to `dashboard.env` and restart the unit.
