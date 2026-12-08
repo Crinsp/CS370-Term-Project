@@ -48,12 +48,18 @@ fi
 # either is missing.
 TLS_DIR="$HOME/.config/cs370/tls"
 if [ ! -f "$TLS_DIR/cert.pem" ] || [ ! -f "$TLS_DIR/key.pem" ]; then
+    command -v openssl >/dev/null || {
+        echo "deploy: openssl not found; cannot make a TLS certificate" >&2; exit 1; }
     mkdir -p "$TLS_DIR"
     host="$(hostname)"
     ( umask 077
+      # Cleans up a partial pair on any failure below (openssl's own error
+      # reaches the deploy log, unlike before); a no-op once both mv's
+      # below have already moved the .tmp files away.
+      trap 'rm -f "$TLS_DIR/key.pem.tmp" "$TLS_DIR/cert.pem.tmp"' EXIT
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
           -subj "/CN=$host.local" -addext "subjectAltName=DNS:$host,DNS:$host.local" \
-          -keyout "$TLS_DIR/key.pem.tmp" -out "$TLS_DIR/cert.pem.tmp" 2>/dev/null
+          -keyout "$TLS_DIR/key.pem.tmp" -out "$TLS_DIR/cert.pem.tmp"
       mv "$TLS_DIR/key.pem.tmp" "$TLS_DIR/key.pem"
       mv "$TLS_DIR/cert.pem.tmp" "$TLS_DIR/cert.pem" )
     echo "generated a self-signed dashboard certificate in $TLS_DIR"

@@ -1,3 +1,5 @@
+import os
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -167,6 +169,60 @@ class NonAsciiConfiguredPasswordTests(unittest.TestCase):
 
     def test_wrong_ascii_attempt_against_non_ascii_password_fails_cleanly(self):
         self.assertFalse(auth.check_password("1.2.3.4", "wrong"))
+
+
+class WritePasswordTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.env_file = os.path.join(self._tmp.name, "dashboard.env")
+
+    def _write(self, text):
+        with open(self.env_file, "w") as f:
+            f.write(text)
+
+    def _read(self):
+        with open(self.env_file) as f:
+            return f.read()
+
+    def test_rewrites_the_password_line_and_keeps_the_rest(self):
+        self._write("CS370_DASHBOARD_PASSWORD=old\nCS370_DASHBOARD_SECRET=abc\n")
+        auth.write_password(self.env_file, "new-password")
+        self.assertEqual(self._read(), "CS370_DASHBOARD_PASSWORD=new-password\n"
+                                        "CS370_DASHBOARD_SECRET=abc\n")
+
+    def test_a_duplicate_password_line_collapses_to_one(self):
+        self._write("CS370_DASHBOARD_PASSWORD=old\nCS370_DASHBOARD_PASSWORD=also-old\n")
+        auth.write_password(self.env_file, "new-password")
+        self.assertEqual(self._read(), "CS370_DASHBOARD_PASSWORD=new-password\n")
+
+    def test_a_missing_password_line_is_appended(self):
+        self._write("CS370_DASHBOARD_SECRET=abc\n")
+        auth.write_password(self.env_file, "new-password")
+        self.assertEqual(self._read(), "CS370_DASHBOARD_SECRET=abc\n"
+                                        "CS370_DASHBOARD_PASSWORD=new-password\n")
+
+    def test_a_missing_file_raises_oserror(self):
+        with self.assertRaises(OSError):
+            auth.write_password(os.path.join(self._tmp.name, "no-such-file"), "new-password")
+
+    def test_a_directory_fsync_failure_does_not_raise_or_undo_the_rename(self):
+        # Regression for the bug where a failure here (after the rename
+        # already landed the new password on disk) made write_password
+        # raise, so the caller reported the change as failed and left the
+        # running server on the old password -- while the file on disk
+        # already held the new one.
+        self._write("CS370_DASHBOARD_PASSWORD=old\n")
+        real_open = os.open
+
+        def flaky_open(path, *a, **kw):
+            if path == self._tmp.name:
+                raise OSError("simulated directory open failure")
+            return real_open(path, *a, **kw)
+
+        with mock.patch("os.open", side_effect=flaky_open), mock.patch("sys.stderr"):
+            auth.write_password(self.env_file, "new-password")  # must not raise
+        self.assertEqual(self._read(), "CS370_DASHBOARD_PASSWORD=new-password\n")
 
 
 if __name__ == "__main__":

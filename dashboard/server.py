@@ -40,6 +40,10 @@ target_temp_max=30
 
 CSRF_KEY = "csrf_token"
 LOGIN_AT_KEY = "login_at"
+# request.remote_addr is None for a request with no peer address (rare, but
+# possible depending on the WSGI server); /login and /password both key the
+# lockout table on this fallback so the two routes share one bucket for it.
+UNKNOWN_ADDR = "unknown"
 
 # Issue #92: a captured session cookie must not stay valid for Flask's
 # default 31 days. Flask's PERMANENT_SESSION_LIFETIME alone slides forward
@@ -192,7 +196,7 @@ def create_app() -> Flask:
         # state-changing routes that matter.
         error = None
         if request.method == "POST":
-            ok, wait = auth.try_login(request.remote_addr or "unknown",
+            ok, wait = auth.try_login(request.remote_addr or UNKNOWN_ADDR,
                                       request.form.get("password", ""))
             if wait > 0:
                 error = f"Too many attempts. Try again in {wait:.0f}s."
@@ -226,7 +230,7 @@ def create_app() -> Flask:
         new = request.form.get("new", "")
         # The current password goes through the same lockout as /login, so
         # this form is no faster a way to guess it.
-        ok, wait = auth.try_login(request.remote_addr or "unknown", current)
+        ok, wait = auth.try_login(request.remote_addr or UNKNOWN_ADDR, current)
         if wait > 0:
             error = f"Too many attempts. Try again in {wait:.0f}s."
         elif not ok:

@@ -8,17 +8,26 @@ import os
 import selectors
 import shutil
 import signal
-import ssl
-import tempfile
-import urllib.request
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Stops urllib from following the redirect after a successful login,
+    so the test can read that response's own headers (the Set-Cookie)."""
+
+    def redirect_request(self, *a, **kw):
+        return None
 
 
 def _free_port() -> int:
@@ -113,6 +122,23 @@ class RunningProcessTests(unittest.TestCase):
         returncode = self.proc.wait(timeout=10)
         self.assertEqual(returncode, 0)
 
+    def test_plain_http_cookie_is_not_marked_secure(self):
+        # The counterpart to TlsConfigTests.test_serves_https_with_a_secure_cookie:
+        # SESSION_COOKIE_SECURE must stay off when nothing asked for TLS, or a
+        # plain-HTTP dev/test setup would send a cookie no plain-HTTP request
+        # can ever return.
+        _wait_for_line(self.proc.stdout, timeout=10)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/login", method="POST",
+                                     data=b"password=x-long-enough-pw")
+        opener = urllib.request.build_opener(_NoRedirect())
+        try:
+            resp = opener.open(req, timeout=10)
+        except urllib.error.HTTPError as e:  # the 302 after a correct login
+            resp = e
+        self.assertEqual(resp.status, 302)
+        cookie = resp.headers.get("Set-Cookie", "")
+        self.assertNotIn("Secure", cookie)
+
 
 class TlsConfigTests(unittest.TestCase):
     """Issue #96: CS370_DASHBOARD_TLS_CERT/_KEY. A misconfiguration exits 1
@@ -155,9 +181,7 @@ class TlsConfigTests(unittest.TestCase):
         req = urllib.request.Request(f"https://127.0.0.1:{port}/login", method="POST",
                                      data=b"password=x-long-enough-pw")
         opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=client_context()),
-            type("NoRedirect", (urllib.request.HTTPRedirectHandler,),
-                 {"redirect_request": lambda *a, **k: None}))
+            urllib.request.HTTPSHandler(context=client_context()), _NoRedirect())
         try:
             resp = opener.open(req, timeout=10)
         except urllib.error.HTTPError as e:  # the 302 after a correct login

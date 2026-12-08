@@ -9,6 +9,7 @@ not come up wide open on the LAN.
 """
 import hmac
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -107,8 +108,9 @@ def write_password(env_file: str, new: str) -> None:
     """Rewrites env_file (dashboard.env) with CS370_DASHBOARD_PASSWORD=new,
     keeping every other line. Atomic: a 0600 temp file in the same
     directory is fsynced and renamed over it, so a crash leaves the old
-    file or the new one, never a half-written password. Raises OSError;
-    the caller logs it. `new` must have passed new_password_problem()."""
+    file or the new one, never a half-written password. Raises OSError up
+    to the rename; the caller logs it and the password is unchanged.
+    `new` must have passed new_password_problem()."""
     with open(env_file, encoding="utf-8") as f:
         lines = f.read().splitlines()
     out, replaced = [], False
@@ -130,17 +132,28 @@ def write_password(env_file: str, new: str) -> None:
             os.fsync(f.fileno())
         os.replace(tmp, env_file)
         tmp = None
-        dfd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
     finally:
         if tmp is not None:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+    # The rename above already landed the new password on disk, so from
+    # here on a failure is a durability-only concern (surviving a power
+    # loss right after the rename), not a correctness one. Raising it
+    # would tell the caller the change failed and leave the running
+    # server on the old password while the file already holds the new
+    # one -- worse than the fsync just not happening, so it is logged and
+    # swallowed instead.
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as e:
+        print(f"dashboard: new password saved, but could not fsync {directory}: {e}",
+              file=sys.stderr, flush=True)
 
 
 def locked_out(addr: str, now: float | None = None) -> float:

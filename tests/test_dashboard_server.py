@@ -258,6 +258,8 @@ class PasswordChangeTests(DashboardCase):
             resp = self.client.get("/password")
             self.assertIn(b"isn't available", resp.data)
             resp = self.change()
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(b"isn't available", resp.data)
         self.assertIn("testpass-123456", self.env_text())
 
 
