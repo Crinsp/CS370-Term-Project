@@ -29,6 +29,13 @@ ExecStart=@CS370_VENV@/bin/python -m dashboard
 # exit 0 (CLAUDE.md: supervisable, clean exit codes).
 Restart=on-failure
 RestartSec=2
+# Issue #94: a ceiling on what the network-facing process can take from
+# the C daemons. dashboard/httpd.py already caps it at 16 request threads;
+# these are the backstop (the process uses ~40 MB). Needs the memory and
+# pids controllers delegated to the user manager, which systemd does by
+# default: check with `systemctl --user show cs370-dashboard -p MemoryMax,TasksMax`.
+MemoryMax=256M
+TasksMax=64
 
 [Install]
 WantedBy=default.target
