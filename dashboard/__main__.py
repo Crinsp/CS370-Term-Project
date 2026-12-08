@@ -36,6 +36,7 @@ timeout on every connection, and the heartbeat reports how many
 connections were dropped or failed.
 """
 import os
+import resource
 import signal
 import ssl
 import sys
@@ -52,8 +53,11 @@ SERVE_POLL_S = 0.5  # how often serve_forever() wakes to check for shutdown()
 def _heartbeat(pid: int, port: int, server: BoundedWSGIServer) -> None:
     dropped, errors = server.counters()
     scheme = "https" if server.ssl_context is not None else "http"
+    # Peak RSS (ru_maxrss), in KB on Linux: climbs monotonically on a leak,
+    # which is exactly what a 48-hour heartbeat needs to catch.
+    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     print(f"dashboard alive pid={pid} port={port} {scheme} dropped={dropped} "
-          f"conn_errors={errors}", flush=True)
+          f"conn_errors={errors} rss_kb={rss_kb}", flush=True)
 
 
 def _tls_context() -> ssl.SSLContext | None:

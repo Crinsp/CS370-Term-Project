@@ -57,6 +57,7 @@
 #include "ipc.h"
 #include "light_i2c.h"
 #include "record.h"
+#include "rss.h"
 
 /* ------------------------------------------------------------------------
  * 1. Constants and types
@@ -609,8 +610,10 @@ static void log_drops(struct sensord *s, uint64_t now, int force)
 
 static void heartbeat(struct sensord *s, uint64_t now)
 {
-    fprintf(stderr, "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=%d\n",
-            s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down", s->fake);
+    fprintf(stderr,
+            "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=%d rss_kb=%ld\n",
+            s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down", s->fake,
+            cs370_rss_kb());
     s->next_heartbeat_ns = now + HEARTBEAT_NS;
 }
 
