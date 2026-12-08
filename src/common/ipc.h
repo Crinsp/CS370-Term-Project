@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "record.h"
 
@@ -43,6 +44,14 @@ int cs370_listen(const char *path);
 
 /* Accepts one connection. EAGAIN, EWOULDBLOCK and EINTR are not logged. */
 int cs370_accept(int lfd);
+
+/* Checks the peer of an accepted connection with SO_PEERCRED: returns 0 if
+ * its uid is want, otherwise -1 with errno EACCES (the peer's pid and uid
+ * are logged). A getsockopt failure is logged and returned as is. The run
+ * dir is already 0700, so with every service under one user this is
+ * defense in depth (issue #98): it refuses any other user's process that
+ * somehow reaches the socket. */
+int cs370_peer_check(int fd, uid_t want);
 
 /* Connects to path. ENOENT and ECONNREFUSED (peer not up yet), EAGAIN
  * (peer's backlog full) and EINTR are not logged. */

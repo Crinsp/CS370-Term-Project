@@ -387,6 +387,12 @@ static void handle_accept(struct store *s, uint64_t now)
 
     if (fd < 0)
         return; /* logged by cs370_accept unless EAGAIN/EINTR */
+    /* Before the current hub can be replaced (issue #98): only a process of
+     * this user may take over the hub's connection. Logged by the check. */
+    if (cs370_peer_check(fd, geteuid()) != 0) {
+        close_fd(&fd, "hub");
+        return;
+    }
     if (set_nonblock(fd) != 0) {
         close_fd(&fd, "hub");
         return;
