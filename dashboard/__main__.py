@@ -51,25 +51,8 @@ SERVE_POLL_S = 0.5  # how often serve_forever() wakes to check for shutdown()
 
 def _heartbeat(pid: int, port: int, server: BoundedWSGIServer) -> None:
     dropped, errors = server.counters()
-    scheme = "https" if server.ssl_context is not None else "http"
-    print(f"dashboard alive pid={pid} port={port} {scheme} dropped={dropped} "
-          f"conn_errors={errors}", flush=True)
-
-
-def _tls_context() -> ssl.SSLContext | None:
-    """The server-side TLS context from CS370_DASHBOARD_TLS_CERT/_KEY, None
-    for plain HTTP. Raises ValueError (one variable set without the other)
-    or OSError/ssl.SSLError (the files can't be loaded)."""
-    cert = os.environ.get("CS370_DASHBOARD_TLS_CERT", "")
-    key = os.environ.get("CS370_DASHBOARD_TLS_KEY", "")
-    if not cert and not key:
-        return None
-    if not cert or not key:
-        raise ValueError("set both CS370_DASHBOARD_TLS_CERT and CS370_DASHBOARD_TLS_KEY, or neither")
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(cert, key)
-    return ctx
+    print(f"dashboard alive pid={pid} port={port} dropped={dropped} conn_errors={errors}",
+          flush=True)
 
 
 def main() -> int:
@@ -103,7 +86,7 @@ def main() -> int:
         # own message -- this is a second net around that, since relying on
         # a dependency's internal behavior to satisfy CLAUDE.md's "every
         # syscall's error path handled and logged" would be fragile.
-        server = BoundedWSGIServer(host, port, app, tls=tls)
+        server = BoundedWSGIServer(host, port, app)
     except OSError as e:
         print(f"dashboard: cannot bind {host}:{port}: {e}", file=sys.stderr)
         return 1

@@ -10,6 +10,7 @@ its route and sends the dict back as JSON with the returned status code.
 """
 import math
 import os
+import sys
 import time
 
 from tools import history as hist
@@ -87,7 +88,9 @@ def handle_history(query: dict, data_dir: str | None = None, now: int | None = N
             "clock_advisory": CLOCK_ADVISORY,
         }
     except OSError as e:
-        return 500, {"error": f"cannot read history: {e}"}
+        # Issue #98: the OSError text holds absolute paths; log it, don't send it.
+        print(f"dashboard: cannot read history: {e}", file=sys.stderr, flush=True)
+        return 500, {"error": "cannot read history (see the dashboard log)"}
     body.update(generated_at=now, retention_days=hist.RETENTION_DAYS, clamped_from=clamped,
                 clock_advisory=CLOCK_ADVISORY)
     return 200, body

@@ -101,6 +101,47 @@ class SaveTests(ProfileCase):
         self.assertEqual(self.files(), [])
 
 
+class NoPathsInErrorsTests(ProfileCase):
+    """Issue #98: error text reaches the web GUI, so it must not carry
+    absolute paths (the detail goes to stderr instead)."""
+
+    def assertNoPath(self, msg):
+        self.assertNotIn(self._tmp.name, msg)
+        self.assertNotIn("/nonexistent", msg)
+        self.assertNotIn(str(REPO), msg)
+
+    def test_missing_validator_message_has_no_path(self):
+        with mock.patch.dict(os.environ, {"CS370_PROFILECHECK": "/nonexistent/profilecheck"}):
+            with mock.patch("sys.stderr"), self.assertRaises(pf.ProfileError) as cm:
+                pf.save(self.dir, "gecko1", MIN_OK)
+        self.assertNoPath(str(cm.exception))
+
+    def test_unreadable_profile_message_has_no_path(self):
+        pf.save(self.dir, "gecko1", MIN_OK)
+        err = PermissionError(13, "Permission denied", os.path.join(self.dir, "gecko1.profile"))
+        with mock.patch("builtins.open", side_effect=err), mock.patch("sys.stderr"):
+            with self.assertRaises(pf.ProfileError) as cm:
+                pf.read_text(self.dir, "gecko1")
+        self.assertEqual(str(cm.exception), "cannot read gecko1: Permission denied")
+
+    def test_unlistable_directory_message_has_no_path(self):
+        err = PermissionError(13, "Permission denied", self.dir)
+        with mock.patch("tools.profile.os.listdir", side_effect=err), mock.patch("sys.stderr"):
+            with self.assertRaises(pf.ProfileError) as cm:
+                pf.list_profiles(self.dir)
+        self.assertNoPath(str(cm.exception))
+        self.assertIn("Permission denied", str(cm.exception))
+
+    def test_detail_is_logged_to_stderr(self):
+        err = PermissionError(13, "Permission denied", self.dir)
+        with mock.patch("tools.profile.os.listdir", side_effect=err), \
+                mock.patch("sys.stderr") as stderr:
+            with self.assertRaises(pf.ProfileError):
+                pf.list_profiles(self.dir)
+        logged = "".join(c.args[0] for c in stderr.write.call_args_list)
+        self.assertIn(self.dir, logged)
+
+
 class ReadListTests(ProfileCase):
     def test_list_sorted_and_ignores_other_files(self):
         self.assertEqual(pf.list_profiles(self.dir), [])  # no directory yet

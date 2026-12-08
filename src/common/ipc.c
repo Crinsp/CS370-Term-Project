@@ -156,6 +156,26 @@ int cs370_accept(int lfd)
     return fd;
 }
 
+int cs370_peer_check(int fd, uid_t want)
+{
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0)
+        return fail("getsockopt SO_PEERCRED", NULL);
+    if (len != sizeof(cred)) {
+        errno = EPROTO;
+        return fail("getsockopt SO_PEERCRED", "(short result)");
+    }
+    if (cred.uid != want) {
+        fprintf(stderr, "ipc: peer pid=%ld uid=%lu refused (want uid %lu)\n", (long)cred.pid,
+                (unsigned long)cred.uid, (unsigned long)want);
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
 int cs370_connect(const char *path)
 {
     struct sockaddr_un addr;

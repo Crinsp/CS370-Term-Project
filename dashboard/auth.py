@@ -85,64 +85,6 @@ def _matches(given: str) -> bool:
     return hmac.compare_digest(given.encode("utf-8"), configured_password().encode("utf-8"))
 
 
-PASSWORD_VAR = "CS370_DASHBOARD_PASSWORD"
-
-
-def new_password_problem(new: str) -> str | None:
-    """Why `new` can't be the password, or None if it can. Besides the
-    length minimum, it must survive being written as one line of a systemd
-    EnvironmentFile unquoted: no control characters (a newline would add a
-    line), no quotes or backslashes (systemd would unquote/unescape them),
-    and no leading/trailing whitespace (systemd strips it)."""
-    if len(new) < MIN_PASSWORD_LEN:
-        return f"The new password must be at least {MIN_PASSWORD_LEN} characters."
-    if new != new.strip():
-        return "The new password can't start or end with a space."
-    if any(not c.isprintable() or c in "\"'\\" for c in new):
-        return "The new password can't contain quotes, backslashes or control characters."
-    return None
-
-
-def write_password(env_file: str, new: str) -> None:
-    """Rewrites env_file (dashboard.env) with CS370_DASHBOARD_PASSWORD=new,
-    keeping every other line. Atomic: a 0600 temp file in the same
-    directory is fsynced and renamed over it, so a crash leaves the old
-    file or the new one, never a half-written password. Raises OSError;
-    the caller logs it. `new` must have passed new_password_problem()."""
-    with open(env_file, encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    out, replaced = [], False
-    for line in lines:
-        if line.startswith(PASSWORD_VAR + "="):
-            if not replaced:
-                out.append(f"{PASSWORD_VAR}={new}")
-                replaced = True
-            continue  # a duplicate line would shadow the new value
-        out.append(line)
-    if not replaced:
-        out.append(f"{PASSWORD_VAR}={new}")
-    directory = os.path.dirname(os.path.abspath(env_file))
-    fd, tmp = tempfile.mkstemp(prefix=".dashboard.env.", suffix=".tmp", dir=directory)  # 0600
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, env_file)
-        tmp = None
-        dfd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-
-
 def locked_out(addr: str, now: float | None = None) -> float:
     """Seconds remaining in addr's lockout, or 0 if it may try now."""
     now = time.time() if now is None else now
