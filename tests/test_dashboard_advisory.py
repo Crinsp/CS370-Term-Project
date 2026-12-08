@@ -36,18 +36,21 @@ class AdviseAvailabilityTests(unittest.TestCase):
         self.assertFalse(result["available"])
         self.assertIn("No active profile", result["reason"])
 
-    def test_unreadable_profile_is_unavailable_same_as_none(self):
-        # advise() cannot tell "no active profile" apart from "the active
-        # profile could not be read" -- both arrive as None. The caller
-        # (dashboard/server.py, issue #118) is what tells those two apart
-        # for the exact wording shown; this module only needs one branch.
-        result = advisory.advise(None, status())
-        self.assertFalse(result["available"])
+    # advise() cannot tell "no active profile" apart from "the active
+    # profile could not be read" -- both arrive as None. The caller
+    # (dashboard/server.py, issue #118) is what tells those two apart for
+    # the exact wording shown; this module only needs the one branch
+    # test_no_active_profile_is_unavailable above already covers.
 
     def test_status_unavailable_is_unavailable(self):
         result = advisory.advise(profile(), status(ok=False, reason="the hub may be down"))
         self.assertFalse(result["available"])
         self.assertEqual(result["reason"], "the hub may be down")
+
+    def test_status_unavailable_with_no_reason_uses_the_fallback_text(self):
+        result = advisory.advise(profile(), {"ok": False})
+        self.assertFalse(result["available"])
+        self.assertEqual(result["reason"], "Live status unavailable.")
 
 
 class AdviseVerdictTests(unittest.TestCase):
@@ -97,6 +100,33 @@ class AdviseVerdictTests(unittest.TestCase):
         self.assertEqual(result["rh_verdict"], "unknown")
         self.assertIsNone(result["temp_value"])
 
+    def test_value_exactly_at_min_is_within_range(self):
+        dht = {"state": "live", "suspect": False, "fake": False, "age_s": 1.0,
+               "value": {"temp_c": 26.0, "rh": 55.0}}
+        result = advisory.advise(profile(), status(dht=dht))
+        self.assertEqual(result["rh_verdict"], "within_range")
+
+    def test_value_exactly_at_max_is_within_range(self):
+        dht = {"state": "live", "suspect": False, "fake": False, "age_s": 1.0,
+               "value": {"temp_c": 26.0, "rh": 65.0}}
+        result = advisory.advise(profile(), status(dht=dht))
+        self.assertEqual(result["rh_verdict"], "within_range")
+
+    def test_fake_dht_reading_is_labeled_fake(self):
+        dht = {"state": "live", "suspect": False, "fake": True, "age_s": 1.0,
+               "value": {"temp_c": 26.0, "rh": 60.0}}
+        result = advisory.advise(profile(), status(dht=dht))
+        self.assertEqual(result["rh_verdict"], "within_range")
+        self.assertTrue(result["rh_fake"])
+        self.assertTrue(result["temp_fake"])
+
+    def test_dead_dht_is_not_labeled_fake_since_nothing_is_shown(self):
+        dht = {"state": "dead", "suspect": False, "fake": True, "age_s": None,
+               "value": {"temp_c": None, "rh": None}}
+        result = advisory.advise(profile(), status(dht=dht))
+        self.assertFalse(result["rh_fake"])
+        self.assertFalse(result["temp_fake"])
+
 
 class RiskNoteTests(unittest.TestCase):
     def test_bright_light_with_direct_sunlight_profile_gives_a_note(self):
@@ -142,6 +172,37 @@ class RiskNoteTests(unittest.TestCase):
                  "value": {"lux": 5000.0}}
         result = advisory.advise(profile(sunlight="direct"), status(light=light))
         self.assertIsNone(result["risk_note"])
+
+    def test_lux_exactly_at_threshold_gives_a_note(self):
+        light = {"state": "live", "suspect": False, "fake": False, "age_s": 0.5,
+                 "value": {"lux": advisory.BRIGHT_LUX_THRESHOLD}}
+        result = advisory.advise(profile(sunlight="direct"), status(light=light))
+        self.assertIsNotNone(result["risk_note"])
+
+    def test_fake_light_reading_labels_the_note_fake(self):
+        light = {"state": "live", "suspect": False, "fake": True, "age_s": 0.5,
+                 "value": {"lux": 5000.0}}
+        result = advisory.advise(profile(sunlight="direct"), status(light=light))
+        self.assertIsNotNone(result["risk_note"])
+        self.assertTrue(result["light_fake"])
+
+    def test_no_note_means_light_fake_is_false(self):
+        result = advisory.advise(profile(sunlight="none"), status())
+        self.assertFalse(result["light_fake"])
+
+
+class TargetRangeTests(unittest.TestCase):
+    def test_min_greater_than_max_is_unknown_not_a_guess(self):
+        fields = profile(target_rh_min="70", target_rh_max="50")
+        result = advisory.advise(fields, status())
+        self.assertIsNone(result["target_rh"])
+        self.assertEqual(result["rh_verdict"], "unknown")
+
+    def test_nan_target_is_unknown(self):
+        fields = profile(target_rh_min="nan", target_rh_max="65")
+        result = advisory.advise(fields, status())
+        self.assertIsNone(result["target_rh"])
+        self.assertEqual(result["rh_verdict"], "unknown")
 
 
 if __name__ == "__main__":

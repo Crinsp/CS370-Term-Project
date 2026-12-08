@@ -14,6 +14,9 @@ this module only compares two already-validated numbers for display.
 """
 from __future__ import annotations
 
+import math
+from typing import TypedDict
+
 # Judgment call, not a derived constant: there is no calibration data for
 # "how bright is bright enough to raise evaporation risk" for this specific
 # tank. Chosen well above typical indoor ambient light (a lit room is
@@ -24,19 +27,62 @@ BRIGHT_LUX_THRESHOLD = 1000.0
 
 RISKY_SUNLIGHT = ("indirect", "direct")
 
+Verdict = str  # "within_range" | "too_low" | "too_high" | "unknown"
+
+
+class Advice(TypedDict):
+    """advise()'s return shape -- the template's contract.
+
+    "available" is False (with a plain "reason") only when there is
+    nothing honest to show at all: no active profile, or status.json
+    itself unavailable. Every other field is only meaningful when
+    available is True; the dict still has them (as None/"unknown"/False)
+    so the template never needs a second shape to branch on.
+
+    rh_fake/temp_fake/light_fake: CLAUDE.md requires fake data labeled
+    everywhere it appears, and off the Pi get_sensors() returns fake
+    readings by default, so this is not a rare case to forget. True only
+    when the corresponding value/note is actually shown (mirrors how
+    rh_value etc. are None rather than a number when the source is not
+    trustworthy) -- a value that is not shown has nothing to label.
+    """
+    available: bool
+    reason: str | None
+    target_rh: tuple[float, float] | None
+    target_temp: tuple[float, float] | None
+    rh_value: float | None
+    temp_value: float | None
+    rh_verdict: Verdict
+    temp_verdict: Verdict
+    rh_fake: bool
+    temp_fake: bool
+    risk_note: str | None
+    light_fake: bool
+
+
+def _unavailable(reason: str) -> Advice:
+    return Advice(available=False, reason=reason, target_rh=None, target_temp=None,
+                  rh_value=None, temp_value=None, rh_verdict="unknown", temp_verdict="unknown",
+                  rh_fake=False, temp_fake=False, risk_note=None, light_fake=False)
+
 
 def _target_range(fields: dict, min_key: str, max_key: str) -> tuple[float, float] | None:
     """fields[min_key]/[max_key] as a (min, max) float pair, or None if
-    either is missing or not a number. Day targets are required by the
-    validator, so this should never be None for a profile that passed it --
-    kept defensive anyway rather than trusting that blindly."""
+    either is missing, not a number, non-finite, or not min < max. Day
+    targets are required and range-checked by the validator, so this
+    should never be None for a profile that passed it -- kept defensive
+    anyway rather than trusting that blindly, since a NaN or a swapped
+    min/max would otherwise make every reading look too_low or too_high."""
     try:
-        return float(fields[min_key]), float(fields[max_key])
+        lo, hi = float(fields[min_key]), float(fields[max_key])
     except (KeyError, TypeError, ValueError):
         return None
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        return None
+    return lo, hi
 
 
-def _verdict(value: float | None, target: tuple[float, float] | None) -> str:
+def _verdict(value: float | None, target: tuple[float, float] | None) -> Verdict:
     """"within_range", "too_low", "too_high", or "unknown" (no target, or
     no trustworthy value to compare) -- never a guess."""
     if value is None or target is None:
@@ -49,68 +95,70 @@ def _verdict(value: float | None, target: tuple[float, float] | None) -> str:
     return "within_range"
 
 
-def _risk_note(fields: dict, light: dict) -> str | None:
-    """A plain-language evaporation-risk note, or None. Only ever based on
-    a live, non-suspect light reading -- a dead, stale or suspect light
+def _risk_note(fields: dict, light: dict) -> tuple[str | None, bool]:
+    """(note, fake): a plain-language evaporation-risk note and whether the
+    light reading behind it is fake, or (None, False). Only ever based on a
+    live, non-suspect light reading -- a dead, stale or suspect light
     source cannot support a claim about current brightness (CLAUDE.md:
     never show a dead/stale/suspect reading as if it were current)."""
     if fields.get("sunlight") not in RISKY_SUNLIGHT:
-        return None
+        return None, False
     if light.get("state") != "live" or light.get("suspect"):
-        return None
-    lux = light.get("value", {}).get("lux")
+        return None, False
+    lux = (light.get("value") or {}).get("lux")
     if lux is None or lux < BRIGHT_LUX_THRESHOLD:
-        return None
-    return ("Bright light detected and this tank gets natural light -- the humidity "
+        return None, False
+    note = ("Bright light detected and this tank gets natural light -- the humidity "
             "reading may run low from evaporation right now.")
+    return note, bool(light.get("fake"))
 
 
-def advise(profile_fields: dict | None, status: dict) -> dict:
+def advise(profile_fields: dict | None, status: dict) -> Advice:
     """profile_fields: tools/profile.py's read() result for the active
     profile, or None if there is no active profile, or it could not be read
     (the caller already knows that via profiles_snapshot(); this module
     never touches the filesystem itself). status: status.read_status()'s
-    result.
+    result. See the Advice TypedDict above for the return shape.
 
-    Returns a dict the template renders directly:
-        {"available": bool, "reason": str | None,
-         "target_rh": (min, max) | None, "target_temp": (min, max) | None,
-         "rh_value": float | None, "temp_value": float | None,
-         "rh_verdict": "within_range"|"too_low"|"too_high"|"unknown",
-         "temp_verdict": same four values,
-         "risk_note": str | None}
-
-    "available" is False (with a plain reason) only when there is nothing
-    honest to show at all: no active profile, or status.json itself
-    unavailable (the hub may be down). It does NOT require the DHT reading
-    to be live -- a dead/stale/suspect DHT still gets "unknown" verdicts
-    below (the target range is profile data, not sensor data, and is shown
-    either way), matching how the rest of the status page says a sensor is
-    untrustworthy rather than hiding the whole card.
+    "available" is False only when there is nothing honest to show at all:
+    no active profile, or status.json itself unavailable (the hub may be
+    down). It does NOT require the DHT reading to be live -- a
+    dead/stale/suspect DHT still gets "unknown" verdicts (the target range
+    is profile data, not sensor data, and is shown either way), matching
+    how the rest of the status page says a sensor is untrustworthy rather
+    than hiding the whole card.
     """
     if profile_fields is None:
-        return {"available": False, "reason": "No active profile is set."}
+        return _unavailable("No active profile is set.")
     if not status.get("ok"):
-        return {"available": False, "reason": status.get("reason") or "Live status unavailable."}
+        return _unavailable(status.get("reason") or "Live status unavailable.")
 
-    dht = status["sources"]["dht"]
-    light = status["sources"]["light"]
+    sources = status.get("sources") or {}
+    dht = sources.get("dht") or {}
+    light = sources.get("light") or {}
 
     target_rh = _target_range(profile_fields, "target_rh_min", "target_rh_max")
     target_temp = _target_range(profile_fields, "target_temp_min", "target_temp_max")
 
     dht_trustworthy = dht.get("state") == "live" and not dht.get("suspect")
-    rh_value = dht["value"]["rh"] if dht_trustworthy else None
-    temp_value = dht["value"]["temp_c"] if dht_trustworthy else None
+    dht_value = dht.get("value") or {}
+    rh_value = dht_value.get("rh") if dht_trustworthy else None
+    temp_value = dht_value.get("temp_c") if dht_trustworthy else None
+    dht_fake = bool(dht.get("fake")) if dht_trustworthy else False
 
-    return {
-        "available": True,
-        "reason": None,
-        "target_rh": target_rh,
-        "target_temp": target_temp,
-        "rh_value": rh_value,
-        "temp_value": temp_value,
-        "rh_verdict": _verdict(rh_value, target_rh),
-        "temp_verdict": _verdict(temp_value, target_temp),
-        "risk_note": _risk_note(profile_fields, light),
-    }
+    risk_note, light_fake = _risk_note(profile_fields, light)
+
+    return Advice(
+        available=True,
+        reason=None,
+        target_rh=target_rh,
+        target_temp=target_temp,
+        rh_value=rh_value,
+        temp_value=temp_value,
+        rh_verdict=_verdict(rh_value, target_rh),
+        temp_verdict=_verdict(temp_value, target_temp),
+        rh_fake=dht_fake,
+        temp_fake=dht_fake,
+        risk_note=risk_note,
+        light_fake=light_fake,
+    )
