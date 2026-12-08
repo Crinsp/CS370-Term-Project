@@ -272,6 +272,7 @@ def create_app() -> Flask:
             if wait > 0:
                 error = f"Too many attempts. Try again in {wait:.0f}s."
             elif ok:
+                session.permanent = True
                 session[auth.SESSION_KEY] = True
                 session[LOGIN_AT_KEY] = int(time.time())
                 return redirect(_safe_next(request.args.get("next")))
