@@ -47,6 +47,7 @@
 #include "ipc.h"
 #include "queue.h"
 #include "record.h"
+#include "rss.h"
 
 /* ------------------------------------------------------------------------
  * 1. Constants and types
@@ -134,6 +135,8 @@ struct hub {
     uint64_t accept_resume_ns;   /* listener left out of poll until then; 0 = polled */
     int accept_paused;           /* accept() is failing for lack of resources */
     struct source_state sources[CS370_SOURCE_COUNT];
+    enum liveness logged_state[CS370_SOURCE_COUNT]; /* last state log_state_change printed */
+    int state_known[CS370_SOURCE_COUNT]; /* 0 until the first tick records one */
     uint64_t next_status_ns;     /* when status.json is next due */
     uint64_t status_write_ns;    /* how often it is rewritten */
     uint64_t dead_ns;            /* DEAD threshold, both sources */
@@ -294,9 +297,9 @@ static void heartbeat(struct hub *h, uint64_t now)
         clients += h->clients[i] >= 0;
     fprintf(stderr,
             "hub alive clients=%d queued=%zu dropped=%" PRIu64 " rejected=%" PRIu64
-            " store=%s\n",
+            " store=%s rss_kb=%ld\n",
             clients, h->q.len, h->q.dropped, h->rejected,
-            h->store_fd >= 0 ? "up" : "down");
+            h->store_fd >= 0 ? "up" : "down", cs370_rss_kb());
     h->next_heartbeat_ns = now + HEARTBEAT_NS;
 }
 
@@ -363,6 +366,30 @@ static enum liveness source_state_of(const struct hub *h, int source, uint64_t n
     return LIVE;
 }
 
+static const char *liveness_name(enum liveness st)
+{
+    return st == LIVE ? "live" : st == STALE ? "stale" : "dead";
+}
+
+/* Logs a source's LIVE/STALE/DEAD transition the moment status_tick notices
+ * it, so a 48-hour log shows degradation and recovery as an explicit line,
+ * not just something inferable from a client socket closing and reopening
+ * (already logged separately, but a STALE->DEAD transition with the socket
+ * still open, or waiting out the DEAD threshold before a reconnect, has no
+ * other visible line). The first tick after startup only records the
+ * state: nothing actually changed from an unknown starting point, so there
+ * is nothing to log yet. */
+static void log_state_change(struct hub *h, int source, const char *name, uint64_t now)
+{
+    enum liveness st = source_state_of(h, source, now);
+
+    if (h->state_known[source] && st != h->logged_state[source])
+        fprintf(stderr, "hub %s state %s -> %s\n", name,
+                liveness_name(h->logged_state[source]), liveness_name(st));
+    h->logged_state[source] = st;
+    h->state_known[source] = 1;
+}
+
 /* Appends one snprintf'd chunk at buf[off] and returns the new offset, or
  * (size_t)-1 on overflow (checked against cap) or if off is already
  * (size_t)-1 (a prior append in the same chain already failed). Every
@@ -402,7 +429,7 @@ static size_t append_source(char *buf, size_t cap, size_t off, const char *name,
 
     off = append_fmt(buf, cap, off,
                       "\"%s\":{\"state\":\"%s\",\"suspect\":%s,\"fake\":%s,\"age_s\":", name,
-                      st == LIVE ? "live" : st == STALE ? "stale" : "dead",
+                      liveness_name(st),
                       show && (s->flags & CS370_FLAG_SUSPECT) ? "true" : "false",
                       show && (s->flags & CS370_FLAG_FAKE) ? "true" : "false");
     off = s->last_good_ns == 0
@@ -485,6 +512,8 @@ out:
  * failed write (logged by write_status) must not stall the cadence. */
 static void status_tick(struct hub *h, uint64_t now)
 {
+    log_state_change(h, CS370_SOURCE_DHT, "dht", now);
+    log_state_change(h, CS370_SOURCE_LIGHT, "light", now);
     write_status(h, now);
     h->next_status_ns = now + h->status_write_ns;
 }

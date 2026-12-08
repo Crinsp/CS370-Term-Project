@@ -51,6 +51,7 @@
 
 #include "record.h"
 #include "rollup.h"
+#include "rss.h"
 
 /* ------------------------------------------------------------------------
  * 1. Constants and types
@@ -239,9 +240,9 @@ static void heartbeat(struct rollup *s, uint64_t now)
     fprintf(stderr,
             "rollup alive records=%" PRIu64 " rows=%" PRIu64 " rejected=%" PRIu64
             " unclocked=%" PRIu64 " gaps=%" PRIu64 " state=%s segment=seg-%" PRIu64 "-%" PRIu32
-            ".cs370 offset=%" PRIu64 "\n",
+            ".cs370 offset=%" PRIu64 " rss_kb=%ld\n",
             s->records, s->rows, s->rejected, s->unclocked, s->gaps, state_name(s->state),
-            s->read.boot_id, s->read.index, s->read.offset);
+            s->read.boot_id, s->read.index, s->read.offset, cs370_rss_kb());
     s->next_heartbeat_ns = now + HEARTBEAT_NS;
 }
 
