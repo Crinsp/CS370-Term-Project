@@ -20,6 +20,9 @@ import ipaddress
 import os
 import secrets
 import socket
+import sys
+import time
+from datetime import timedelta
 
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 
@@ -116,8 +119,8 @@ def create_app() -> Flask:
     # logged in across a service restart); CS370_DASHBOARD_SECRET lets an
     # operator keep sessions alive across restarts if they want to. Either
     # way the key also depends on the password (_derive_key, issue #92).
-    app.secret_key = _derive_key(os.environ.get("CS370_DASHBOARD_SECRET") or os.urandom(32),
-                                 password)
+    secret = os.environ.get("CS370_DASHBOARD_SECRET") or os.urandom(32)
+    app.secret_key = _derive_key(secret, password)
     app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(seconds=SESSION_LIFETIME_S)
     # Lax blocks a cross-site <form> POST (another site's page submitting to
     # this one) from carrying the session cookie at all; the per-request
@@ -206,6 +209,47 @@ def create_app() -> Flask:
         session.pop(auth.SESSION_KEY, None)
         session.pop(CSRF_KEY, None)
         session.pop(LOGIN_AT_KEY, None)
+        return redirect(url_for("login"))
+
+    @app.route("/password", methods=["GET", "POST"])
+    def password_change():
+        # Issue #96: change the password without SSH. Needs to know which
+        # file the unit reads it from (CS370_DASHBOARD_ENV_FILE, set by the
+        # unit); without that, say so instead of changing it only until the
+        # next restart.
+        env_file = os.environ.get("CS370_DASHBOARD_ENV_FILE")
+        if not env_file:
+            return render_template("password.html", available=False, error=None)
+        if request.method == "GET":
+            return render_template("password.html", available=True, error=None)
+        current = request.form.get("current", "")
+        new = request.form.get("new", "")
+        # The current password goes through the same lockout as /login, so
+        # this form is no faster a way to guess it.
+        ok, wait = auth.try_login(request.remote_addr or "unknown", current)
+        if wait > 0:
+            error = f"Too many attempts. Try again in {wait:.0f}s."
+        elif not ok:
+            error = "The current password is wrong."
+        elif new != request.form.get("confirm", ""):
+            error = "The new passwords don't match."
+        else:
+            error = auth.new_password_problem(new)
+        if error is None:
+            try:
+                auth.write_password(env_file, new)
+            except OSError as e:
+                # The detail (with paths) goes to the journal only (#98).
+                print(f"dashboard: cannot save the new password: {e}", file=sys.stderr,
+                      flush=True)
+                error = "Could not save the new password (see the dashboard log)."
+        if error is not None:
+            return render_template("password.html", available=True, error=error), 400
+        os.environ[auth.PASSWORD_VAR] = new
+        # A new key: every session, this one included, is now invalid
+        # (issue #92), so a captured cookie dies with the old password.
+        app.secret_key = _derive_key(secret, new)
+        session.clear()
         return redirect(url_for("login"))
 
     @app.route("/")

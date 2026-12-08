@@ -13,7 +13,8 @@
 # Password: CS370_DASHBOARD_PASSWORD (and CS370_DASHBOARD_SECRET, which
 # keeps logins valid across restarts) come from the EnvironmentFile below.
 # deploy.sh generates it once with mode 0600 and never overwrites it; edit
-# it to change the password, then restart this unit. The dashboard refuses
+# it to change the password, then restart this unit, or use the dashboard's
+# Password page (issue #96), which rewrites it. The dashboard refuses
 # to start without a password (dashboard/auth.py). It also needs
 # the release's build/profilecheck, which the deploy workflow builds.
 [Unit]
@@ -23,6 +24,12 @@ Description=cs370 dashboard (LAN-only web GUI, dashboard/README.md)
 Type=simple
 WorkingDirectory=@CS370_REPO@
 EnvironmentFile=%h/.config/cs370/dashboard.env
+# HTTPS with the self-signed pair deploy.sh makes (issue #96), and the file
+# the dashboard's change-password page rewrites. Set here, not in
+# dashboard.env, because deploy.sh never rewrites an existing dashboard.env.
+Environment=CS370_DASHBOARD_TLS_CERT=%h/.config/cs370/tls/cert.pem
+Environment=CS370_DASHBOARD_TLS_KEY=%h/.config/cs370/tls/key.pem
+Environment=CS370_DASHBOARD_ENV_FILE=%h/.config/cs370/dashboard.env
 ExecStart=@CS370_VENV@/bin/python -m dashboard
 # No KillSignal= needed: systemd's default stop signal is SIGTERM, which
 # dashboard/__main__.py now catches to shut the server down cleanly and

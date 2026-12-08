@@ -6,7 +6,11 @@ test is signal handling and process exit codes.
 """
 import os
 import selectors
+import shutil
 import signal
+import ssl
+import tempfile
+import urllib.request
 import socket
 import subprocess
 import sys
@@ -108,6 +112,59 @@ class RunningProcessTests(unittest.TestCase):
         self.proc.send_signal(signal.SIGTERM)
         returncode = self.proc.wait(timeout=10)
         self.assertEqual(returncode, 0)
+
+
+class TlsConfigTests(unittest.TestCase):
+    """Issue #96: CS370_DASHBOARD_TLS_CERT/_KEY. A misconfiguration exits 1
+    with a logged reason instead of silently serving plain HTTP."""
+
+    def test_only_one_tls_variable_exits_1(self):
+        result = _run({"CS370_DASHBOARD_PASSWORD": "x-long-enough-pw",
+                       "CS370_DASHBOARD_TLS_CERT": "/nonexistent/cert.pem"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("TLS", result.stderr)
+
+    def test_unloadable_files_exit_1(self):
+        result = _run({"CS370_DASHBOARD_PASSWORD": "x-long-enough-pw",
+                       "CS370_DASHBOARD_TLS_CERT": "/nonexistent/cert.pem",
+                       "CS370_DASHBOARD_TLS_KEY": "/nonexistent/key.pem"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("dashboard: TLS:", result.stderr)
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a test certificate")
+    def test_serves_https_with_a_secure_cookie(self):
+        from tests.test_dashboard_httpd import client_context, make_cert
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cert, key = make_cert(tmp.name)
+        port = _free_port()
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "dashboard"], cwd=REPO,
+            env={"PATH": os.environ.get("PATH", ""), "CS370_DASHBOARD_PASSWORD": "x-long-enough-pw",
+                 "CS370_DASHBOARD_HOST": "127.0.0.1", "CS370_DASHBOARD_PORT": str(port),
+                 "CS370_DASHBOARD_TLS_CERT": cert, "CS370_DASHBOARD_TLS_KEY": key},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def cleanup():
+            proc.terminate()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.addCleanup(cleanup)
+        self.assertIn("https", _wait_for_line(proc.stdout, timeout=10))
+        req = urllib.request.Request(f"https://127.0.0.1:{port}/login", method="POST",
+                                     data=b"password=x-long-enough-pw")
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=client_context()),
+            type("NoRedirect", (urllib.request.HTTPRedirectHandler,),
+                 {"redirect_request": lambda *a, **k: None}))
+        try:
+            resp = opener.open(req, timeout=10)
+        except urllib.error.HTTPError as e:  # the 302 after a correct login
+            resp = e
+        self.assertEqual(resp.status, 302)
+        cookie = resp.headers.get("Set-Cookie", "")
+        self.assertIn("Secure", cookie)
 
 
 if __name__ == "__main__":
