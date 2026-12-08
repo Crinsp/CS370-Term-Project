@@ -109,6 +109,16 @@ main {
   border-radius: 4px;
   margin-left: 0.4rem;
 }
+.verdict-within_range { color: #146c2e; font-weight: 600; }
+.verdict-too_low, .verdict-too_high { color: #a01c1c; font-weight: 600; }
+.verdict-unknown { color: #666; font-weight: 600; }
+.risk-note {
+  background: #fff3cd;
+  border: 1px solid #e0b000;
+  color: #6b5300;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+}
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #eee; }
 .error { color: #a01c1c; font-weight: 600; }
