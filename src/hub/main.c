@@ -36,6 +36,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +87,9 @@
  * could land up to a second after a tiny test threshold already passed,
  * making the transition unobservable. */
 #define STATUS_WRITE_NS (1000ull * NS_PER_MS)
+/* Worst case is two source objects (state/suspect/fake/age_s/value, the
+ * longest being a STALE DHT entry with a 10-digit age) plus the envelope,
+ * well under 400 bytes; 1024 leaves generous headroom. */
 #define STATUS_JSON_BUFSZ 1024
 
 /* Fixed pollfd slots; the store (when connected) and the clients follow. */
@@ -326,7 +330,12 @@ static int handle_signals(struct hub *h, uint64_t now)
  * its sensord is connected right now. Computed fresh from h->clients[]/
  * h->last_source[] rather than tracked incrementally, so every client-close
  * path (recv == 0, a hard recv error, the reject-streak close, POLLNVAL)
- * reflects it with no extra bookkeeping to keep in step. */
+ * reflects it with no extra bookkeeping to keep in step.
+ *
+ * Assumes one sensord connection reports at most one source for its whole
+ * lifetime (the IPC contract: one sensord binary per physical sensor). A
+ * connection that sent both sources would make whichever one is not its
+ * latest record look disconnected, dropping it to at least STALE. */
 static int source_connected(const struct hub *h, int source)
 {
     for (int i = 0; i < MAX_CLIENTS; i++)
@@ -354,11 +363,32 @@ static enum liveness source_state_of(const struct hub *h, int source, uint64_t n
     return LIVE;
 }
 
+/* Appends one snprintf'd chunk at buf[off] and returns the new offset, or
+ * (size_t)-1 on overflow (checked against cap) or if off is already
+ * (size_t)-1 (a prior append in the same chain already failed). Every
+ * status.json field goes through this, so append_source() and write_status()
+ * below read as a plain sequence of appends instead of a repeated
+ * n < 0 || (size_t)n >= cap - off check after each one. */
+static size_t append_fmt(char *buf, size_t cap, size_t off, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (off == (size_t)-1)
+        return (size_t)-1;
+    va_start(ap, fmt);
+    n = vsnprintf(buf + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - off)
+        return (size_t)-1;
+    return off + (size_t)n;
+}
+
 /* Appends one source's status.json object at buf[off] and returns the new
- * offset, or (size_t)-1 if it would overflow buf (STATUS_JSON_BUFSZ is sized
- * so this never happens; the caller treats it as "skip this write" rather
- * than risk a truncated file). value/suspect/fake are shown only once the
- * source has ever had a good sample and is not currently DEAD -- a dead or
+ * offset, or (size_t)-1 on overflow (STATUS_JSON_BUFSZ is sized so this
+ * never happens; the caller treats it as "skip this write" rather than risk
+ * a truncated file). value/suspect/fake are shown only once the source has
+ * ever had a good sample and is not currently DEAD -- a dead or
  * never-sampled source must never look like it has a current reading
  * (CLAUDE.md). age_s stays populated as long as any good sample ever
  * arrived, DEAD or not: how long ago it was last seen remains informative
@@ -369,34 +399,23 @@ static size_t append_source(char *buf, size_t cap, size_t off, const char *name,
     const struct source_state *s = &h->sources[source];
     enum liveness st = source_state_of(h, source, now);
     int show = s->last_good_ns != 0 && st != DEAD;
-    int n;
 
-    n = snprintf(buf + off, cap - off,
-                 "\"%s\":{\"state\":\"%s\",\"suspect\":%s,\"fake\":%s,\"age_s\":", name,
-                 st == LIVE ? "live" : st == STALE ? "stale" : "dead",
-                 show && (s->flags & CS370_FLAG_SUSPECT) ? "true" : "false",
-                 show && (s->flags & CS370_FLAG_FAKE) ? "true" : "false");
-    if (n < 0 || (size_t)n >= cap - off)
-        return (size_t)-1;
-    off += (size_t)n;
-
-    n = s->last_good_ns == 0
-            ? snprintf(buf + off, cap - off, "null")
-            : snprintf(buf + off, cap - off, "%.3f", (double)(now - s->last_good_ns) / 1e9);
-    if (n < 0 || (size_t)n >= cap - off)
-        return (size_t)-1;
-    off += (size_t)n;
-
+    off = append_fmt(buf, cap, off,
+                      "\"%s\":{\"state\":\"%s\",\"suspect\":%s,\"fake\":%s,\"age_s\":", name,
+                      st == LIVE ? "live" : st == STALE ? "stale" : "dead",
+                      show && (s->flags & CS370_FLAG_SUSPECT) ? "true" : "false",
+                      show && (s->flags & CS370_FLAG_FAKE) ? "true" : "false");
+    off = s->last_good_ns == 0
+              ? append_fmt(buf, cap, off, "null")
+              : append_fmt(buf, cap, off, "%.3f", (double)(now - s->last_good_ns) / 1e9);
     if (source == CS370_SOURCE_DHT)
-        n = show ? snprintf(buf + off, cap - off, ",\"value\":{\"temp_c\":%.1f,\"rh\":%.1f}}",
-                            s->temp_c / 10.0, s->rh / 10.0)
-                 : snprintf(buf + off, cap - off, ",\"value\":{\"temp_c\":null,\"rh\":null}}");
+        off = show ? append_fmt(buf, cap, off, ",\"value\":{\"temp_c\":%.1f,\"rh\":%.1f}}",
+                                 s->temp_c / 10.0, s->rh / 10.0)
+                   : append_fmt(buf, cap, off, ",\"value\":{\"temp_c\":null,\"rh\":null}}");
     else
-        n = show ? snprintf(buf + off, cap - off, ",\"value\":{\"lux\":%.3f}}", (double)s->lux)
-                 : snprintf(buf + off, cap - off, ",\"value\":{\"lux\":null}}");
-    if (n < 0 || (size_t)n >= cap - off)
-        return (size_t)-1;
-    return off + (size_t)n;
+        off = show ? append_fmt(buf, cap, off, ",\"value\":{\"lux\":%.3f}}", (double)s->lux)
+                   : append_fmt(buf, cap, off, ",\"value\":{\"lux\":null}}");
+    return off;
 }
 
 /* Atomically replaces $CS370_RUN_DIR/status.json: temp file in the same dir,
@@ -411,28 +430,19 @@ static void write_status(struct hub *h, uint64_t now)
     char path[PATH_MAX], tmp_path[PATH_MAX];
     struct timespec ts;
     size_t off;
-    int fd = -1, n, ok = 0;
+    int fd = -1, ok = 0;
 
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         fprintf(stderr, "hub: clock_gettime(REALTIME): %s\n", strerror(errno));
         return;
     }
 
-    n = snprintf(buf, sizeof(buf), "{\"generated_at\":%" PRIu64 ",\"sources\":{",
-                 (uint64_t)ts.tv_sec);
-    off = (n < 0 || (size_t)n >= sizeof(buf)) ? (size_t)-1 : (size_t)n;
-    if (off != (size_t)-1)
-        off = append_source(buf, sizeof(buf), off, "dht", h, CS370_SOURCE_DHT, now);
-    if (off != (size_t)-1 && off + 1 < sizeof(buf)) {
-        buf[off++] = ',';
-        off = append_source(buf, sizeof(buf), off, "light", h, CS370_SOURCE_LIGHT, now);
-    } else if (off != (size_t)-1) {
-        off = (size_t)-1;
-    }
-    if (off != (size_t)-1) {
-        n = snprintf(buf + off, sizeof(buf) - off, "}}\n");
-        off = (n < 0 || (size_t)n >= sizeof(buf) - off) ? (size_t)-1 : off + (size_t)n;
-    }
+    off = append_fmt(buf, sizeof(buf), 0, "{\"generated_at\":%" PRIu64 ",\"sources\":{",
+                      (uint64_t)ts.tv_sec);
+    off = append_source(buf, sizeof(buf), off, "dht", h, CS370_SOURCE_DHT, now);
+    off = append_fmt(buf, sizeof(buf), off, ",");
+    off = append_source(buf, sizeof(buf), off, "light", h, CS370_SOURCE_LIGHT, now);
+    off = append_fmt(buf, sizeof(buf), off, "}}\n");
     if (off == (size_t)-1) {
         fprintf(stderr, "hub: status.json buffer too small, skipping write\n");
         return;
@@ -445,7 +455,7 @@ static void write_status(struct hub *h, uint64_t now)
         return;
     }
 
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
         fprintf(stderr, "hub: open %s: %s\n", tmp_path, strerror(errno));
         goto out;

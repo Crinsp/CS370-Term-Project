@@ -1107,7 +1107,7 @@ static void test_status_disconnect_is_stale(void)
 
     close(fd);
     fd = -1;
-    CHECK(wait_log("hub client fd=", 2000)); /* the hub noticed the close */
+    CHECK(wait_log(" closed\n", 2000)); /* the hub noticed the close, not just the earlier connect */
     CHECK(wait_status("\"dht\":{\"state\":\"stale\"", 2000));
     CHECK(status_has("\"value\":{\"temp_c\":25.0,\"rh\":55.0}"));
     CHECK(stop_hub(pid) == 0);
@@ -1203,6 +1203,75 @@ out:
     finish_run_dir(before);
 }
 
+/* The age-based half of STALE (docs/design/01-architecture.md): a source
+ * whose connection stays open the whole time still goes stale once its last
+ * good sample is older than 3 sample periods, distinct from
+ * test_status_disconnect_is_stale's connection-closed half of the same rule. */
+static void test_status_live_to_stale_by_age(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("status-age");
+    setenv("CS370_HUB_STATUS_WRITE_NS", "20000000", 1); /* 20 ms */
+    setenv("CS370_HUB_LIGHT_PERIOD_NS", "50000000", 1);  /* 50 ms: LIVE window 150 ms */
+    pid = start_hub();
+    fd = connect_hub();
+    CHECK(pid > 0 && fd >= 0);
+    if (pid <= 0 || fd < 0)
+        goto out;
+
+    struct cs370_record r = make_record(0, CS370_SOURCE_LIGHT, 0);
+    CHECK(cs370_send_record(fd, &r) == 0);
+    CHECK(wait_status("\"light\":{\"state\":\"live\"", 2000));
+
+    /* Still connected, nothing more sent: the sample just ages past the
+     * (overridden, tiny) LIVE window with no disconnect involved. */
+    CHECK(wait_status("\"light\":{\"state\":\"stale\"", 2000));
+    CHECK(status_has("\"value\":{\"lux\":42.000}"));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
+    unsetenv("CS370_HUB_STATUS_WRITE_NS");
+    unsetenv("CS370_HUB_LIGHT_PERIOD_NS");
+    finish_run_dir(before);
+}
+
+/* An invalid override (here 0, which env_override_u64 rejects same as an
+ * out-of-range value) is logged and the default is kept, same as
+ * src/store/main.c's env_override_u64 the hub's copy mirrors. */
+static void test_status_env_override_invalid(void)
+{
+    int before = failures;
+    pid_t pid = -1;
+
+    use_run_dir("status-badenv");
+    setenv("CS370_HUB_DEAD_NS", "0", 1);
+    pid = start_hub();
+    CHECK(pid > 0);
+    if (pid <= 0)
+        goto out;
+
+    CHECK(wait_log("hub: CS370_HUB_DEAD_NS=0 is not a number from 1 to", 2000));
+    /* Rejected but not fatal: the hub still comes up and keeps writing
+     * status.json on the (kept) default. */
+    CHECK(wait_status("\"generated_at\"", 2000));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    unsetenv("CS370_HUB_DEAD_NS");
+    finish_run_dir(before);
+}
+
 /* An unusable run dir (group/other accessible) is a startup failure: exit 1
  * without creating hub.sock. */
 static void test_startup_failure(void)
@@ -1246,6 +1315,8 @@ int main(void)
     test_status_disconnect_is_stale();
     test_status_dead_after_timeout();
     test_status_suspect_fake();
+    test_status_live_to_stale_by_age();
+    test_status_env_override_invalid();
     test_startup_failure();
 
     if (rmdir(base) != 0)
