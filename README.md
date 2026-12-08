@@ -62,8 +62,7 @@ code on a branch  ──push──▶ Pull Request
    ```
    Or use the GitHub web UI: Releases → Draft a new release → choose a new tag like `v0.1.0`.
    - Pre-releases don't deploy.
-   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older **tag** under "Use workflow from". A branch is skipped: only tags deploy.
-   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older tag. Only roll back to `v0.1.0` or later. Every release from then on builds `build/` in the workflow. An older tree would have its `build/` deleted by the rsync and leave the services pointing at programs that no longer exist.
+   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older **tag** under "Use workflow from". A branch is skipped: only tags deploy. Only roll back to `v0.1.0` or later. Every release from then on builds `build/` in the workflow. An older tree would have its `build/` deleted by the rsync and leave the services pointing at programs that no longer exist.
 
 Deploys run on the Pi's self-hosted runner (`.github/workflows/deploy.yml`). The workflow builds the C core with `make` (a build failure stops the deploy before the Pi is touched), syncs the release into `/srv/cs370`, and runs `deploy.sh`. That script installs, enables, restarts and health-checks every service (see "Services" below), so the device is in use as soon as the run goes green. `/srv/cs370/VERSION` names the last release that passed its health check. If `/srv/cs370/VERSION.failed` exists, a newer release is on disk and failed its health check. Watch it in the **Actions** tab. If a service fails its health check the run goes red and shows that service's log.
 
