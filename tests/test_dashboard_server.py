@@ -1,7 +1,9 @@
+import json
 import os
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -297,6 +299,36 @@ class PasswordChangeTests(DashboardCase):
 
 
 class IndexPageTests(DashboardCase):
+    """Issue #118: the recommendation card on / (dashboard/advisory.py's
+    advise(), wired to the active profile and live status)."""
+
+    def setUp(self):
+        super().setUp()
+        self._run_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._run_dir.cleanup)
+        self._run_patch = mock.patch.dict(os.environ, {"CS370_RUN_DIR": self._run_dir.name},
+                                           clear=False)
+        self._run_patch.start()
+        self.addCleanup(self._run_patch.stop)
+
+    def _write_status(self, dht=None, light=None):
+        data = {
+            "generated_at": time.time(),
+            "sources": {
+                "dht": dht or {"state": "live", "suspect": False, "fake": False, "age_s": 1.0,
+                               "value": {"temp_c": 26.0, "rh": 60.0}},
+                "light": light or {"state": "live", "suspect": False, "fake": False, "age_s": 0.5,
+                                    "value": {"lux": 10.0}},
+            },
+        }
+        with open(os.path.join(self._run_dir.name, "status.json"), "w") as f:
+            json.dump(data, f)
+
+    def _activate_profile(self, text=MIN_OK):
+        self.client.post("/profiles",
+                          data={"name": "gecko1", "text": text, "csrf_token": self.csrf()})
+        self.client.post("/profiles/gecko1/activate", data={"csrf_token": self.csrf()})
+
     def test_shows_unavailable_banner_with_no_status_json(self):
         self.login()
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -305,6 +337,62 @@ class IndexPageTests(DashboardCase):
             resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn(b"Live status unavailable", resp.data)
+
+    def test_no_active_profile_shows_plain_message(self):
+        self.login()
+        self._write_status()
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"No active profile is set", resp.data)
+
+    def test_within_range_shows_target_and_verdict(self):
+        self.login()
+        self._activate_profile()
+        self._write_status()
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"40-60", resp.data)
+        self.assertIn(b"within range", resp.data)
+
+    def test_dead_dht_explains_why_rather_than_just_saying_unknown(self):
+        self.login()
+        self._activate_profile()
+        self._write_status(dht={"state": "dead", "suspect": False, "fake": False,
+                                 "age_s": None, "value": {"temp_c": None, "rh": None}})
+        resp = self.client.get("/")
+        self.assertIn(b"unknown", resp.data)
+        self.assertIn(b"has not reported in too long to trust", resp.data)
+
+    def test_fake_dht_value_shows_a_fake_badge_on_the_recommendation(self):
+        self.login()
+        self._activate_profile()
+        self._write_status(dht={"state": "live", "suspect": False, "fake": True, "age_s": 1.0,
+                                 "value": {"temp_c": 26.0, "rh": 50.0}})
+        resp = self.client.get("/")
+        self.assertIn(b"FAKE", resp.data)
+
+    def test_risk_note_is_shown_for_bright_light_with_direct_sunlight(self):
+        self.login()
+        self._activate_profile(MIN_OK + "sunlight=direct\n")
+        self._write_status(light={"state": "live", "suspect": False, "fake": False,
+                                   "age_s": 0.5, "value": {"lux": 5000.0}})
+        resp = self.client.get("/")
+        self.assertIn(b"evaporation", resp.data)
+
+    def test_unreadable_active_profile_shows_the_specific_reason_not_the_generic_one(self):
+        # advise() itself cannot tell "no active profile" apart from "the
+        # active profile could not be read" -- both arrive as fields=None.
+        # index() is what tells them apart (dashboard/server.py's
+        # active_profile_fields()); this proves that wiring actually works.
+        self.login()
+        self._activate_profile()
+        self._write_status()
+        profile_path = os.path.join(self._tmp.name, "profiles", "gecko1.profile")
+        with open(profile_path, "w") as f:
+            f.write("not a valid profile file at all\n")
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn(b"No active profile is set", resp.data)
 
 
 class ApiHistoryRouteTests(DashboardCase):

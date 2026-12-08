@@ -10,6 +10,50 @@
   <br><a href="{{ url_for('history_page') }}">History</a> still reflects what has actually been recorded.
 </div>
 {% else %}
+  <div class="card">
+    <h2>Recommendation</h2>
+    {% if not advice.available %}
+      <p>{{ advice.reason }}</p>
+    {% else %}
+      <p>
+        Humidity target:
+        {{ "%.0f-%.0f"|format(advice.target_rh[0], advice.target_rh[1]) if advice.target_rh else "not set" }}%
+        &nbsp; current:
+        {% if advice.rh_value is not none %}
+          {{ "%.1f"|format(advice.rh_value) }}%
+          <span class="verdict-{{ advice.rh_verdict }}">{{ advice.rh_verdict|replace("_", " ") }}</span>
+          {% if advice.rh_fake %}<span class="badge-fake">FAKE</span>{% endif %}
+        {% elif advice.dht_state == "dead" %}
+          <span class="verdict-unknown">unknown</span> -- the sensor has not reported in too long to trust.
+        {% elif advice.dht_state == "stale" %}
+          <span class="verdict-unknown">unknown</span> -- the last sample is too old to trust.
+        {% elif advice.dht_suspect %}
+          <span class="verdict-unknown">unknown</span> -- the latest value failed a plausibility check.
+        {% else %}
+          <span class="verdict-unknown">unknown</span>
+        {% endif %}
+      </p>
+      <p>
+        Temperature target:
+        {{ "%.0f-%.0f"|format(advice.target_temp[0], advice.target_temp[1]) if advice.target_temp else "not set" }} &deg;C
+        &nbsp; current:
+        {% if advice.temp_value is not none %}
+          {{ "%.1f"|format(advice.temp_value) }} &deg;C
+          <span class="verdict-{{ advice.temp_verdict }}">{{ advice.temp_verdict|replace("_", " ") }}</span>
+          {% if advice.temp_fake %}<span class="badge-fake">FAKE</span>{% endif %}
+        {% else %}
+          <span class="verdict-unknown">unknown</span>
+        {% endif %}
+      </p>
+      {% if advice.risk_note %}
+        <p class="risk-note">
+          {{ advice.risk_note }}
+          {% if advice.light_fake %}<span class="badge-fake">FAKE</span>{% endif %}
+        </p>
+      {% endif %}
+    {% endif %}
+  </div>
+
   {% for src, label in [("dht", "Temperature / humidity"), ("light", "Light")] %}
   {% set s = status.sources[src] %}
   <div class="card">

@@ -27,7 +27,7 @@ from datetime import timedelta
 
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 
-from dashboard import api, auth, status
+from dashboard import advisory, api, auth, status
 from tools import profile as pf
 
 NEW_PROFILE_TEMPLATE = """format=1
@@ -155,6 +155,22 @@ def create_app() -> Flask:
             return pf.list_profiles(pdir), pf.get_active(pdir), False
         except pf.ProfileError:
             return [], None, True
+
+    def active_profile_fields() -> tuple[dict | None, str | None]:
+        """(fields, error) for the active profile. fields is None both when
+        there is no active profile and when it could not be read --
+        advisory.advise() cannot tell those two apart (both arrive as
+        None), so error carries the specific reason for the latter case,
+        for index() to use in place of advise()'s generic fallback text."""
+        _, active, unavailable = profiles_snapshot()
+        if unavailable:
+            return None, "The profiles directory could not be read."
+        if active is None:
+            return None, None
+        try:
+            return pf.read(profiles_dir(), active), None
+        except pf.ProfileError as e:
+            return None, str(e)
 
     @app.context_processor
     def inject_tabs():
@@ -309,7 +325,12 @@ def create_app() -> Flask:
 
     @app.route("/")
     def index():
-        return render_template("index.html", status=status.read_status())
+        live_status = status.read_status()
+        fields, profile_error = active_profile_fields()
+        advice = advisory.advise(fields, live_status)
+        if fields is None and profile_error:
+            advice = {**advice, "reason": profile_error}
+        return render_template("index.html", status=live_status, advice=advice)
 
     @app.route("/history")
     def history_page():
