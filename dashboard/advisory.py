@@ -66,6 +66,28 @@ def _unavailable(reason: str) -> Advice:
                   rh_fake=False, temp_fake=False, risk_note=None, light_fake=False)
 
 
+def _finite(x) -> float | None:
+    """x if it is a real, finite, non-bool number; otherwise None. A NaN,
+    an infinity or a non-numeric value from status.json should already be
+    caught upstream by dashboard/status.py's own validation, but advise()
+    takes an arbitrary dict per its docstring and must not crash on one, or
+    worse, silently treat it as a real reading: a NaN compares false to
+    both "< lo" and "> hi" and would otherwise read as within_range, and a
+    NaN lux is not "< threshold" and would otherwise trigger the risk
+    note -- the two failure modes CLAUDE.md most directly forbids."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _value_of(source: dict) -> dict:
+    """source["value"] if it is a dict, else {} -- source itself may be {}
+    (a missing/absent source), and even a present source's "value" could be
+    any JSON type if status.json were malformed."""
+    v = source.get("value")
+    return v if isinstance(v, dict) else {}
+
+
 def _target_range(fields: dict, min_key: str, max_key: str) -> tuple[float, float] | None:
     """fields[min_key]/[max_key] as a (min, max) float pair, or None if
     either is missing, not a number, non-finite, or not min < max. Day
@@ -105,7 +127,7 @@ def _risk_note(fields: dict, light: dict) -> tuple[str | None, bool]:
         return None, False
     if light.get("state") != "live" or light.get("suspect"):
         return None, False
-    lux = (light.get("value") or {}).get("lux")
+    lux = _finite(_value_of(light).get("lux"))
     if lux is None or lux < BRIGHT_LUX_THRESHOLD:
         return None, False
     note = ("Bright light detected and this tank gets natural light -- the humidity "
@@ -141,10 +163,15 @@ def advise(profile_fields: dict | None, status: dict) -> Advice:
     target_temp = _target_range(profile_fields, "target_temp_min", "target_temp_max")
 
     dht_trustworthy = dht.get("state") == "live" and not dht.get("suspect")
-    dht_value = dht.get("value") or {}
-    rh_value = dht_value.get("rh") if dht_trustworthy else None
-    temp_value = dht_value.get("temp_c") if dht_trustworthy else None
-    dht_fake = bool(dht.get("fake")) if dht_trustworthy else False
+    dht_value = _value_of(dht)
+    rh_value = _finite(dht_value.get("rh")) if dht_trustworthy else None
+    temp_value = _finite(dht_value.get("temp_c")) if dht_trustworthy else None
+    # Tracked per value, not as one shared dht_fake: a NaN rh next to a
+    # perfectly good temp_c must not leave rh_fake true with nothing shown,
+    # nor temp_fake false for a value that is.
+    dht_fake_claimed = bool(dht.get("fake"))
+    rh_fake = dht_fake_claimed and rh_value is not None
+    temp_fake = dht_fake_claimed and temp_value is not None
 
     risk_note, light_fake = _risk_note(profile_fields, light)
 
@@ -157,8 +184,8 @@ def advise(profile_fields: dict | None, status: dict) -> Advice:
         temp_value=temp_value,
         rh_verdict=_verdict(rh_value, target_rh),
         temp_verdict=_verdict(temp_value, target_temp),
-        rh_fake=dht_fake,
-        temp_fake=dht_fake,
+        rh_fake=rh_fake,
+        temp_fake=temp_fake,
         risk_note=risk_note,
         light_fake=light_fake,
     )

@@ -204,6 +204,73 @@ class TargetRangeTests(unittest.TestCase):
         self.assertIsNone(result["target_rh"])
         self.assertEqual(result["rh_verdict"], "unknown")
 
+    def test_missing_target_key_is_unknown_not_a_crash(self):
+        fields = profile()
+        del fields["target_rh_min"]
+        result = advisory.advise(fields, status())
+        self.assertIsNone(result["target_rh"])
+        self.assertEqual(result["rh_verdict"], "unknown")
+
+    def test_none_target_value_is_unknown_not_a_crash(self):
+        fields = profile(target_rh_min=None)
+        result = advisory.advise(fields, status())
+        self.assertIsNone(result["target_rh"])
+        self.assertEqual(result["rh_verdict"], "unknown")
+
+
+class DefensiveInputTests(unittest.TestCase):
+    """status.json's own shape should already be guaranteed by
+    dashboard/status.py's validation before advise() ever sees it, but
+    advise() takes an arbitrary dict per its docstring and must not crash
+    or, worse, mislabel garbage as a trustworthy reading."""
+
+    def test_nan_rh_is_unknown_not_within_range(self):
+        dht = {"state": "live", "suspect": False, "fake": False, "age_s": 1.0,
+               "value": {"temp_c": 26.0, "rh": float("nan")}}
+        result = advisory.advise(profile(), status(dht=dht))
+        self.assertEqual(result["rh_verdict"], "unknown")
+        self.assertIsNone(result["rh_value"])
+
+    def test_non_numeric_rh_is_unknown_not_a_crash(self):
+        dht = {"state": "live", "suspect": False, "fake": False, "age_s": 1.0,
+               "value": {"temp_c": 26.0, "rh": "garbage"}}
+        result = advisory.advise(profile(), status(dht=dht))
+        self.assertEqual(result["rh_verdict"], "unknown")
+        self.assertIsNone(result["rh_value"])
+
+    def test_nan_lux_gives_no_note(self):
+        light = {"state": "live", "suspect": False, "fake": False, "age_s": 0.5,
+                 "value": {"lux": float("nan")}}
+        result = advisory.advise(profile(sunlight="direct"), status(light=light))
+        self.assertIsNone(result["risk_note"])
+
+    def test_non_numeric_lux_gives_no_note_not_a_crash(self):
+        light = {"state": "live", "suspect": False, "fake": False, "age_s": 0.5,
+                 "value": {"lux": "garbage"}}
+        result = advisory.advise(profile(sunlight="direct"), status(light=light))
+        self.assertIsNone(result["risk_note"])
+
+    def test_missing_sources_key_does_not_crash(self):
+        result = advisory.advise(profile(), {"ok": True, "generated_at": 1000})
+        self.assertTrue(result["available"])
+        self.assertEqual(result["rh_verdict"], "unknown")
+        self.assertIsNone(result["risk_note"])
+
+    def test_missing_dht_and_light_keys_do_not_crash(self):
+        result = advisory.advise(profile(), {"ok": True, "generated_at": 1000, "sources": {}})
+        self.assertEqual(result["rh_verdict"], "unknown")
+        self.assertIsNone(result["risk_note"])
+
+    def test_value_not_a_dict_does_not_crash(self):
+        dht = {"state": "live", "suspect": False, "fake": False, "age_s": 1.0,
+               "value": "garbage"}
+        light = {"state": "live", "suspect": False, "fake": False, "age_s": 0.5,
+                 "value": "garbage"}
+        result = advisory.advise(profile(), status(dht=dht, light=light))
+        self.assertEqual(result["rh_verdict"], "unknown")
+        self.assertIsNone(result["rh_value"])
+        self.assertIsNone(result["risk_note"])
+
 
 if __name__ == "__main__":
     unittest.main()
