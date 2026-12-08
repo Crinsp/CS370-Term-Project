@@ -1,7 +1,12 @@
 """dashboard/httpd.py (issue #94): the dashboard's server has a bounded
 number of worker threads and a timeout on every connection, unlike
 Werkzeug's development server."""
+import os
+import shutil
 import socket
+import ssl
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -86,6 +91,67 @@ class BoundedWSGIServerTests(BoundedServerCase):
         for _ in range(5):
             self.assertTrue(self.get(server).startswith(b"HTTP/1.0 200"))
         self.assertEqual(server.counters()[0], 0)
+
+
+def make_cert(directory: str) -> tuple[str, str]:
+    """A throwaway self-signed pair for 127.0.0.1, the way deploy.sh makes one."""
+    cert, key = os.path.join(directory, "cert.pem"), os.path.join(directory, "key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                    "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                    "-keyout", key, "-out", cert], check=True, capture_output=True)
+    return cert, key
+
+
+def client_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # self-signed, like the Pi's
+    return ctx
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a test certificate")
+class TlsTests(BoundedServerCase):
+    """Issue #96: HTTPS, with the handshake done per connection in a worker
+    under the timeout, not in accept() on the serving thread."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cert, key = make_cert(tmp.name)
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain(cert, key)
+
+    def https_get(self, server) -> bytes:
+        raw = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        with client_context().wrap_socket(raw, server_hostname="localhost") as s:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            return _read_all(s)
+
+    def test_serves_https(self):
+        server = self.start(tls=self.tls)
+        resp = self.https_get(server)
+        self.assertTrue(resp.startswith(b"HTTP/1.0 200"), resp[:40])
+        self.assertTrue(resp.endswith(b"hello"))
+
+    def test_a_stalled_handshake_does_not_block_other_clients(self):
+        server = self.start(tls=self.tls, timeout_s=5.0)
+        stalled = self.connect(server)  # connects, never says a word
+        start = time.monotonic()
+        self.assertTrue(self.https_get(server).startswith(b"HTTP/1.0 200"))
+        self.assertLess(time.monotonic() - start, 2.0)
+        stalled.close()
+
+    def test_plain_http_to_the_tls_port_is_a_counted_error_not_a_crash(self):
+        server = self.start(tls=self.tls, timeout_s=1.0)
+        try:
+            self.get(server)
+        except ConnectionResetError:
+            pass
+        deadline = time.monotonic() + 3
+        while server.counters()[1] == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(server.counters()[1], 1)
+        self.assertTrue(self.https_get(server).startswith(b"HTTP/1.0 200"))
 
 
 if __name__ == "__main__":

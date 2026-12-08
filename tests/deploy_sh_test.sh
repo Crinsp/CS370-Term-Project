@@ -58,4 +58,16 @@ deploy v3 || fail "healthy deploy after a failure exited nonzero: $(cat "$WORK/o
 [ "$(cat "$TREE/VERSION")" = v3 ] || fail "VERSION is not v3"
 [ ! -e "$TREE/VERSION.failed" ] || fail "VERSION.failed not cleared by a healthy deploy"
 
+# --- 4. the self-signed dashboard certificate (issue #96): made once, key
+#        private, never overwritten by a later deploy
+TLS="$WORK/home/.config/cs370/tls"
+[ -s "$TLS/cert.pem" ] && [ -s "$TLS/key.pem" ] || fail "no certificate/key in $TLS"
+perm="$(stat -c %a "$TLS/key.pem" 2>/dev/null || stat -f %Lp "$TLS/key.pem")"
+[ "$perm" = 600 ] || fail "key.pem has mode $perm, not 600"
+openssl x509 -in "$TLS/cert.pem" -noout >/dev/null 2>&1 || fail "cert.pem is not a certificate"
+before="$(cat "$TLS/cert.pem")"
+deploy v4 || fail "deploy v4 exited nonzero: $(cat "$WORK/out")"
+[ "$(cat "$TLS/cert.pem")" = "$before" ] || fail "a later deploy replaced the certificate"
+[ ! -e "$TLS/cert.pem.tmp" ] && [ ! -e "$TLS/key.pem.tmp" ] || fail "temp files left behind"
+
 echo "deploy_sh_test: all passed"

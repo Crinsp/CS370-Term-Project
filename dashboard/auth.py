@@ -9,6 +9,8 @@ not come up wide open on the LAN.
 """
 import hmac
 import os
+import sys
+import tempfile
 import threading
 import time
 
@@ -82,6 +84,76 @@ def _matches(given: str) -> bool:
     # password would otherwise be an unhandled 500 instead of a normal
     # "Wrong password" -- bytes have no such restriction.
     return hmac.compare_digest(given.encode("utf-8"), configured_password().encode("utf-8"))
+
+
+PASSWORD_VAR = "CS370_DASHBOARD_PASSWORD"
+
+
+def new_password_problem(new: str) -> str | None:
+    """Why `new` can't be the password, or None if it can. Besides the
+    length minimum, it must survive being written as one line of a systemd
+    EnvironmentFile unquoted: no control characters (a newline would add a
+    line), no quotes or backslashes (systemd would unquote/unescape them),
+    and no leading/trailing whitespace (systemd strips it)."""
+    if len(new) < MIN_PASSWORD_LEN:
+        return f"The new password must be at least {MIN_PASSWORD_LEN} characters."
+    if new != new.strip():
+        return "The new password can't start or end with a space."
+    if any(not c.isprintable() or c in "\"'\\" for c in new):
+        return "The new password can't contain quotes, backslashes or control characters."
+    return None
+
+
+def write_password(env_file: str, new: str) -> None:
+    """Rewrites env_file (dashboard.env) with CS370_DASHBOARD_PASSWORD=new,
+    keeping every other line. Atomic: a 0600 temp file in the same
+    directory is fsynced and renamed over it, so a crash leaves the old
+    file or the new one, never a half-written password. Raises OSError up
+    to the rename; the caller logs it and the password is unchanged.
+    `new` must have passed new_password_problem()."""
+    with open(env_file, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    out, replaced = [], False
+    for line in lines:
+        if line.startswith(PASSWORD_VAR + "="):
+            if not replaced:
+                out.append(f"{PASSWORD_VAR}={new}")
+                replaced = True
+            continue  # a duplicate line would shadow the new value
+        out.append(line)
+    if not replaced:
+        out.append(f"{PASSWORD_VAR}={new}")
+    directory = os.path.dirname(os.path.abspath(env_file))
+    fd, tmp = tempfile.mkstemp(prefix=".dashboard.env.", suffix=".tmp", dir=directory)  # 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, env_file)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    # The rename above already landed the new password on disk, so from
+    # here on a failure is a durability-only concern (surviving a power
+    # loss right after the rename), not a correctness one. Raising it
+    # would tell the caller the change failed and leave the running
+    # server on the old password while the file already holds the new
+    # one -- worse than the fsync just not happening, so it is logged and
+    # swallowed instead.
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as e:
+        print(f"dashboard: new password saved, but could not fsync {directory}: {e}",
+              file=sys.stderr, flush=True)
 
 
 def locked_out(addr: str, now: float | None = None) -> float:

@@ -6,15 +6,28 @@ test is signal handling and process exit codes.
 """
 import os
 import selectors
+import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Stops urllib from following the redirect after a successful login,
+    so the test can read that response's own headers (the Set-Cookie)."""
+
+    def redirect_request(self, *a, **kw):
+        return None
 
 
 def _free_port() -> int:
@@ -108,6 +121,74 @@ class RunningProcessTests(unittest.TestCase):
         self.proc.send_signal(signal.SIGTERM)
         returncode = self.proc.wait(timeout=10)
         self.assertEqual(returncode, 0)
+
+    def test_plain_http_cookie_is_not_marked_secure(self):
+        # The counterpart to TlsConfigTests.test_serves_https_with_a_secure_cookie:
+        # SESSION_COOKIE_SECURE must stay off when nothing asked for TLS, or a
+        # plain-HTTP dev/test setup would send a cookie no plain-HTTP request
+        # can ever return.
+        _wait_for_line(self.proc.stdout, timeout=10)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/login", method="POST",
+                                     data=b"password=x-long-enough-pw")
+        opener = urllib.request.build_opener(_NoRedirect())
+        try:
+            resp = opener.open(req, timeout=10)
+        except urllib.error.HTTPError as e:  # the 302 after a correct login
+            resp = e
+        self.assertEqual(resp.status, 302)
+        cookie = resp.headers.get("Set-Cookie", "")
+        self.assertNotIn("Secure", cookie)
+
+
+class TlsConfigTests(unittest.TestCase):
+    """Issue #96: CS370_DASHBOARD_TLS_CERT/_KEY. A misconfiguration exits 1
+    with a logged reason instead of silently serving plain HTTP."""
+
+    def test_only_one_tls_variable_exits_1(self):
+        result = _run({"CS370_DASHBOARD_PASSWORD": "x-long-enough-pw",
+                       "CS370_DASHBOARD_TLS_CERT": "/nonexistent/cert.pem"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("TLS", result.stderr)
+
+    def test_unloadable_files_exit_1(self):
+        result = _run({"CS370_DASHBOARD_PASSWORD": "x-long-enough-pw",
+                       "CS370_DASHBOARD_TLS_CERT": "/nonexistent/cert.pem",
+                       "CS370_DASHBOARD_TLS_KEY": "/nonexistent/key.pem"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("dashboard: TLS:", result.stderr)
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a test certificate")
+    def test_serves_https_with_a_secure_cookie(self):
+        from tests.test_dashboard_httpd import client_context, make_cert
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cert, key = make_cert(tmp.name)
+        port = _free_port()
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "dashboard"], cwd=REPO,
+            env={"PATH": os.environ.get("PATH", ""), "CS370_DASHBOARD_PASSWORD": "x-long-enough-pw",
+                 "CS370_DASHBOARD_HOST": "127.0.0.1", "CS370_DASHBOARD_PORT": str(port),
+                 "CS370_DASHBOARD_TLS_CERT": cert, "CS370_DASHBOARD_TLS_KEY": key},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def cleanup():
+            proc.terminate()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.addCleanup(cleanup)
+        self.assertIn("https", _wait_for_line(proc.stdout, timeout=10))
+        req = urllib.request.Request(f"https://127.0.0.1:{port}/login", method="POST",
+                                     data=b"password=x-long-enough-pw")
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=client_context()), _NoRedirect())
+        try:
+            resp = opener.open(req, timeout=10)
+        except urllib.error.HTTPError as e:  # the 302 after a correct login
+            resp = e
+        self.assertEqual(resp.status, 302)
+        cookie = resp.headers.get("Set-Cookie", "")
+        self.assertIn("Secure", cookie)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,11 @@ Env vars:
   CS370_DASHBOARD_HOST      default 0.0.0.0 -- see the bind-address note
                             below.
   CS370_DASHBOARD_PORT      default 8080 (no root needed, unlike port 80).
+  CS370_DASHBOARD_TLS_CERT  with CS370_DASHBOARD_TLS_KEY: serve HTTPS with
+  CS370_DASHBOARD_TLS_KEY   this PEM certificate and key (issue #96; the
+                            unit points them at the self-signed pair
+                            deploy.sh makes). Both unset: plain HTTP (dev
+                            PCs, tests). One set, or unloadable: exit 1.
 
 Bind address: this Pi also runs Tailscale for the team's own remote dev
 access (README.md), a separate interface from the home LAN Koba's dashboard
@@ -32,6 +37,7 @@ connections were dropped or failed.
 """
 import os
 import signal
+import ssl
 import sys
 import threading
 
@@ -45,8 +51,25 @@ SERVE_POLL_S = 0.5  # how often serve_forever() wakes to check for shutdown()
 
 def _heartbeat(pid: int, port: int, server: BoundedWSGIServer) -> None:
     dropped, errors = server.counters()
-    print(f"dashboard alive pid={pid} port={port} dropped={dropped} conn_errors={errors}",
-          flush=True)
+    scheme = "https" if server.ssl_context is not None else "http"
+    print(f"dashboard alive pid={pid} port={port} {scheme} dropped={dropped} "
+          f"conn_errors={errors}", flush=True)
+
+
+def _tls_context() -> ssl.SSLContext | None:
+    """The server-side TLS context from CS370_DASHBOARD_TLS_CERT/_KEY, None
+    for plain HTTP. Raises ValueError (one variable set without the other)
+    or OSError/ssl.SSLError (the files can't be loaded)."""
+    cert = os.environ.get("CS370_DASHBOARD_TLS_CERT", "")
+    key = os.environ.get("CS370_DASHBOARD_TLS_KEY", "")
+    if not cert and not key:
+        return None
+    if not cert or not key:
+        raise ValueError("set both CS370_DASHBOARD_TLS_CERT and CS370_DASHBOARD_TLS_KEY, or neither")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
 
 
 def main() -> int:
@@ -55,6 +78,16 @@ def main() -> int:
     except ConfigError as e:
         print(f"dashboard: {e}", file=sys.stderr)
         return 1
+
+    try:
+        tls = _tls_context()
+    except (ValueError, OSError, ssl.SSLError) as e:
+        print(f"dashboard: TLS: {e}", file=sys.stderr)
+        return 1
+    if tls is not None:
+        # The session cookie (and with it the login) never travels over
+        # plain HTTP.
+        app.config["SESSION_COOKIE_SECURE"] = True
 
     host = os.environ.get("CS370_DASHBOARD_HOST", "0.0.0.0")
     port_s = os.environ.get("CS370_DASHBOARD_PORT", "8080")
@@ -70,7 +103,7 @@ def main() -> int:
         # own message -- this is a second net around that, since relying on
         # a dependency's internal behavior to satisfy CLAUDE.md's "every
         # syscall's error path handled and logged" would be fragile.
-        server = BoundedWSGIServer(host, port, app)
+        server = BoundedWSGIServer(host, port, app, tls=tls)
     except OSError as e:
         print(f"dashboard: cannot bind {host}:{port}: {e}", file=sys.stderr)
         return 1

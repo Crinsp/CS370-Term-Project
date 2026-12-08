@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dashboard import auth
+from dashboard import auth, server
 from dashboard.auth import ConfigError
 from dashboard.server import create_app
 
@@ -158,6 +158,140 @@ class HostAllowListTests(DashboardCase):
         for host in ("gecko.home", "other.lan:8080"):
             self.assertEqual(client.get("/login", headers={"Host": host}).status_code, 200, host)
         self.assertEqual(client.get("/login", headers={"Host": "evil.example"}).status_code, 400)
+
+
+class PasswordChangeTests(DashboardCase):
+    """Issue #96: change the password from the dashboard, no SSH."""
+
+    def setUp(self):
+        super().setUp()
+        self.env_file = os.path.join(self._tmp.name, "dashboard.env")
+        with open(self.env_file, "w") as f:
+            f.write("CS370_DASHBOARD_PASSWORD=testpass-123456\nCS370_DASHBOARD_SECRET=abc\n")
+        os.chmod(self.env_file, 0o600)
+        p = mock.patch.dict(os.environ, {"CS370_DASHBOARD_ENV_FILE": self.env_file})
+        p.start()
+        self.addCleanup(p.stop)
+        self.login()
+
+    def change(self, current="testpass-123456", new="a-brand-new-pw", confirm=None, csrf=True):
+        data = {"current": current, "new": new, "confirm": new if confirm is None else confirm}
+        if csrf:
+            data["csrf_token"] = self.csrf()
+        return self.client.post("/password", data=data)
+
+    def env_text(self):
+        with open(self.env_file) as f:
+            return f.read()
+
+    def test_form_is_shown(self):
+        resp = self.client.get("/password")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"Change password", resp.data)
+
+    def test_change_rewrites_the_file_and_logs_everyone_out(self):
+        captured = self.client.get_cookie("session").value
+        resp = self.change()
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("/login", resp.headers["Location"])
+        self.assertEqual(self.env_text(),
+                         "CS370_DASHBOARD_PASSWORD=a-brand-new-pw\nCS370_DASHBOARD_SECRET=abc\n")
+        self.assertEqual(os.stat(self.env_file).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(self._tmp.name).count("dashboard.env"), 1)
+        self.assertFalse([n for n in os.listdir(self._tmp.name) if n.endswith(".tmp")])
+        # The cookie from before the change no longer works...
+        self.client.set_cookie("session", captured)
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 302)
+        # ...the old password is refused and the new one works.
+        resp = self.client.post("/login", data={"password": "testpass-123456"})
+        self.assertIn(b"Wrong password", resp.data)
+        resp = self.client.post("/login", data={"password": "a-brand-new-pw"})
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 200)
+
+    def test_wrong_current_password_changes_nothing_and_counts_as_an_attempt(self):
+        before = self.env_text()
+        resp = self.change(current="not-the-password")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"current password is wrong", resp.data)
+        self.assertEqual(self.env_text(), before)
+        self.assertEqual(len(auth._attempts.get("127.0.0.1", [])), 1)
+
+    def test_lockout_applies_to_the_current_password(self):
+        for _ in range(auth._MAX_ATTEMPTS):
+            self.change(current="not-the-password")
+        resp = self.change()
+        self.assertIn(b"Too many attempts", resp.data)
+        self.assertIn("testpass-123456", self.env_text())
+
+    def test_bad_new_passwords_are_refused(self):
+        before = self.env_text()
+        for new, confirm, msg in (("short", None, b"at least 12"),
+                                  ("a-brand-new-pw", "a-different-pw", b"don&#39;t match"),
+                                  ("line\nbreak-123456", None, b"control characters"),
+                                  ('has"quote-123456', None, b"quotes"),
+                                  (" leading-space-pw", None, b"start or end with a space")):
+            resp = self.change(new=new, confirm=confirm)
+            self.assertEqual(resp.status_code, 400, new)
+            self.assertIn(msg, resp.data, new)
+        self.assertEqual(self.env_text(), before)
+
+    def test_missing_csrf_token_is_rejected(self):
+        resp = self.change(csrf=False)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("testpass-123456", self.env_text())
+
+    def test_unwritable_file_gives_a_generic_message(self):
+        err = PermissionError(13, "Permission denied", self.env_file)
+        with mock.patch("dashboard.auth.write_password", side_effect=err), \
+                mock.patch("sys.stderr"):
+            resp = self.change()
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"Could not save the new password", resp.data)
+        self.assertNotIn(self._tmp.name.encode(), resp.data)
+        # Nothing changed: the old password still logs in.
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 200)
+
+    def test_new_password_equal_to_the_current_one_is_refused(self):
+        before = self.env_text()
+        resp = self.change(new="testpass-123456", confirm="testpass-123456")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"must be different", resp.data)
+        self.assertEqual(self.env_text(), before)
+
+    def test_change_holds_a_lock_across_the_check_write_and_swap(self):
+        # Regression: write_password landing on disk and the in-memory
+        # os.environ/secret_key swap used to be two separate, unlocked
+        # steps, so two concurrent changes could interleave and leave the
+        # file and the running server disagreeing about the password
+        # until a restart. write_password runs inside _password_lock, so
+        # a reentrant, non-blocking acquire from here must fail.
+        observed = {}
+        real_write = auth.write_password
+
+        def spy(*a, **kw):
+            # If the lock were NOT already held, this acquires it -- release
+            # again right away so a buggy run doesn't leave it locked for
+            # every later test that shares this module-level lock.
+            got = server._password_lock.acquire(blocking=False)
+            if got:
+                server._password_lock.release()
+            observed["locked"] = not got
+            return real_write(*a, **kw)
+
+        with mock.patch("dashboard.auth.write_password", side_effect=spy):
+            self.change()
+        self.assertTrue(observed.get("locked"))
+
+    def test_not_available_without_an_env_file(self):
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("CS370_DASHBOARD_ENV_FILE")
+            resp = self.client.get("/password")
+            self.assertIn(b"isn't available", resp.data)
+            resp = self.change()
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn(b"isn't available", resp.data)
+        self.assertIn("testpass-123456", self.env_text())
 
 
 class IndexPageTests(DashboardCase):
