@@ -19,3 +19,4 @@ jobs:
       - run: make test
       - run: scripts/e2e.sh
       - run: make asan
+      - run: bash -n scripts/dev-run.sh
