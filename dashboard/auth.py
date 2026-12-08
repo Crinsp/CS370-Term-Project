@@ -17,12 +17,21 @@ SESSION_KEY = "authed"
 # Failed attempts per client address: short, in-memory lockout. Resets on
 # restart -- this is a LAN advisory device, not an account system, so that
 # trade-off is fine and avoids needing any storage for it. The server runs
-# threaded=True, so both the dict and its lock are shared across request
-# threads.
+# requests on several threads, so both the dict and its lock are shared
+# across them.
 _MAX_ATTEMPTS = 5
 _LOCKOUT_S = 30.0
+# Issue #95: one key per source address, so without a cap a LAN host
+# cycling addresses grows the table without bound. When full, expired
+# entries go first, then the address whose last attempt is oldest.
+_MAX_ADDRS = 1024
 _attempts: dict[str, list[float]] = {}
 _attempts_lock = threading.Lock()
+
+# Issue #95: the README tells the user how to set their own password, which
+# may be weak; the lockout only slows guessing, so refuse short ones. The
+# generated default (secrets.token_urlsafe(12)) is 16 characters.
+MIN_PASSWORD_LEN = 12
 
 
 class ConfigError(Exception):
@@ -36,21 +45,69 @@ def configured_password() -> str:
             "CS370_DASHBOARD_PASSWORD is not set. Refusing to start without a password "
             "(issue #49 wants a password gate, not an open dashboard)."
         )
+    if len(pw) < MIN_PASSWORD_LEN:
+        raise ConfigError(
+            f"CS370_DASHBOARD_PASSWORD is shorter than {MIN_PASSWORD_LEN} characters. "
+            "Refusing to start with a weak password (issue #95)."
+        )
     return pw
+
+
+def _wait_locked(addr: str, now: float) -> float:
+    """locked_out() without taking the lock; the caller holds _attempts_lock."""
+    hits = [t for t in _attempts.get(addr, []) if now - t < _LOCKOUT_S]
+    if hits:
+        _attempts[addr] = hits
+    else:
+        _attempts.pop(addr, None)
+    if len(hits) < _MAX_ATTEMPTS:
+        return 0.0
+    return max(0.0, _LOCKOUT_S - (now - hits[0]))
+
+
+def _record_failure_locked(addr: str, now: float) -> None:
+    """Appends a failed attempt, keeping at most _MAX_ADDRS addresses. The
+    caller holds _attempts_lock."""
+    if addr not in _attempts and len(_attempts) >= _MAX_ADDRS:
+        for a in [a for a, hits in _attempts.items() if now - hits[-1] >= _LOCKOUT_S]:
+            del _attempts[a]
+        if len(_attempts) >= _MAX_ADDRS:
+            del _attempts[min(_attempts, key=lambda a: _attempts[a][-1])]
+    _attempts.setdefault(addr, []).append(now)
+
+
+def _matches(given: str) -> bool:
+    # compare_digest raises TypeError on a non-ASCII str (not just a
+    # mismatched type), so a non-ASCII attempt or a non-ASCII configured
+    # password would otherwise be an unhandled 500 instead of a normal
+    # "Wrong password" -- bytes have no such restriction.
+    return hmac.compare_digest(given.encode("utf-8"), configured_password().encode("utf-8"))
 
 
 def locked_out(addr: str, now: float | None = None) -> float:
     """Seconds remaining in addr's lockout, or 0 if it may try now."""
     now = time.time() if now is None else now
     with _attempts_lock:
-        hits = [t for t in _attempts.get(addr, []) if now - t < _LOCKOUT_S]
-        if hits:
-            _attempts[addr] = hits
-        else:
+        return _wait_locked(addr, now)
+
+
+def try_login(addr: str, given: str, now: float | None = None) -> tuple[bool, float]:
+    """The login route's one call (issue #95): checks addr's lockout,
+    compares and records the result in a single critical section, so
+    parallel requests cannot all pass the lockout check before any failure
+    is recorded. Returns (ok, wait): wait > 0 means addr is locked out and
+    the password was not evaluated at all."""
+    now = time.time() if now is None else now
+    with _attempts_lock:
+        wait = _wait_locked(addr, now)
+        if wait > 0:
+            return False, wait
+        ok = _matches(given)
+        if ok:
             _attempts.pop(addr, None)
-    if len(hits) < _MAX_ATTEMPTS:
-        return 0.0
-    return max(0.0, _LOCKOUT_S - (now - hits[0]))
+        else:
+            _record_failure_locked(addr, now)
+    return ok, 0.0
 
 
 def check_password(addr: str, given: str, now: float | None = None) -> bool:
@@ -58,14 +115,10 @@ def check_password(addr: str, given: str, now: float | None = None) -> bool:
     attempt against addr either way the lockout above can see it; a
     correct password clears addr's record."""
     now = time.time() if now is None else now
-    # compare_digest raises TypeError on a non-ASCII str (not just a
-    # mismatched type), so a non-ASCII attempt or a non-ASCII configured
-    # password would otherwise be an unhandled 500 instead of a normal
-    # "Wrong password" -- bytes have no such restriction.
-    ok = hmac.compare_digest(given.encode("utf-8"), configured_password().encode("utf-8"))
+    ok = _matches(given)
     with _attempts_lock:
         if ok:
             _attempts.pop(addr, None)
         else:
-            _attempts.setdefault(addr, []).append(now)
+            _record_failure_locked(addr, now)
     return ok
