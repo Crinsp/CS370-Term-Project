@@ -112,11 +112,11 @@ def create_app() -> Flask:
         # state-changing routes that matter.
         error = None
         if request.method == "POST":
-            wait = auth.locked_out(request.remote_addr or "unknown")
+            ok, wait = auth.try_login(request.remote_addr or "unknown",
+                                      request.form.get("password", ""))
             if wait > 0:
                 error = f"Too many attempts. Try again in {wait:.0f}s."
-            elif auth.check_password(request.remote_addr or "unknown",
-                                      request.form.get("password", "")):
+            elif ok:
                 session[auth.SESSION_KEY] = True
                 return redirect(_safe_next(request.args.get("next")))
             else:

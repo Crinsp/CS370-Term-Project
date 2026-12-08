@@ -55,7 +55,7 @@ class StartupFailureTests(unittest.TestCase):
         self.assertIn("dashboard:", result.stderr)
 
     def test_bad_port_exits_1_with_a_logged_reason(self):
-        result = _run({"CS370_DASHBOARD_PASSWORD": "x", "CS370_DASHBOARD_PORT": "notanumber"})
+        result = _run({"CS370_DASHBOARD_PASSWORD": "x-long-enough-pw", "CS370_DASHBOARD_PORT": "notanumber"})
         self.assertEqual(result.returncode, 1)
         self.assertIn("dashboard:", result.stderr)
         self.assertIn("CS370_DASHBOARD_PORT", result.stderr)
@@ -70,7 +70,7 @@ class StartupFailureTests(unittest.TestCase):
             hog.bind(("127.0.0.1", 0))
             hog.listen(1)
             port = hog.getsockname()[1]
-            result = _run({"CS370_DASHBOARD_PASSWORD": "x", "CS370_DASHBOARD_HOST": "127.0.0.1",
+            result = _run({"CS370_DASHBOARD_PASSWORD": "x-long-enough-pw", "CS370_DASHBOARD_HOST": "127.0.0.1",
                             "CS370_DASHBOARD_PORT": str(port)})
         self.assertEqual(result.returncode, 1)
         self.assertIn("in use", result.stderr)
@@ -81,7 +81,7 @@ class RunningProcessTests(unittest.TestCase):
         self.port = _free_port()
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "dashboard"], cwd=REPO,
-            env={"PATH": os.environ.get("PATH", ""), "CS370_DASHBOARD_PASSWORD": "x",
+            env={"PATH": os.environ.get("PATH", ""), "CS370_DASHBOARD_PASSWORD": "x-long-enough-pw",
                  "CS370_DASHBOARD_HOST": "127.0.0.1", "CS370_DASHBOARD_PORT": str(self.port)},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self._cleanup)

@@ -28,7 +28,7 @@ class DashboardCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self._patch = mock.patch.dict(
             os.environ,
-            {"CS370_DASHBOARD_PASSWORD": "testpass", "CS370_DATA_DIR": self._tmp.name},
+            {"CS370_DASHBOARD_PASSWORD": "testpass-123456", "CS370_DATA_DIR": self._tmp.name},
             clear=False,
         )
         self._patch.start()
@@ -37,7 +37,7 @@ class DashboardCase(unittest.TestCase):
         self.client = self.app.test_client()
 
     def login(self):
-        return self.client.post("/login", data={"password": "testpass"},
+        return self.client.post("/login", data={"password": "testpass-123456"},
                                  follow_redirects=True)
 
     def csrf(self):
@@ -77,19 +77,19 @@ class LoginGateTests(DashboardCase):
 
     def test_next_to_another_site_is_ignored(self):
         for evil in ("//evil.example/x", "/\\evil.example/x", "http://evil.example/x"):
-            resp = self.client.post(f"/login?next={evil}", data={"password": "testpass"})
+            resp = self.client.post(f"/login?next={evil}", data={"password": "testpass-123456"})
             self.assertEqual(resp.status_code, 302)
             self.assertEqual(resp.headers["Location"], "/")
 
     def test_next_to_a_local_path_is_honored(self):
-        resp = self.client.post("/login?next=/history", data={"password": "testpass"})
+        resp = self.client.post("/login?next=/history", data={"password": "testpass-123456"})
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp.headers["Location"], "/history")
 
     def test_lockout_blocks_further_attempts(self):
         for _ in range(auth._MAX_ATTEMPTS):
             self.client.post("/login", data={"password": "nope"})
-        resp = self.client.post("/login", data={"password": "testpass"})
+        resp = self.client.post("/login", data={"password": "testpass-123456"})
         self.assertIn(b"Too many attempts", resp.data)
 
     def test_lockout_expires_through_the_http_layer(self):
@@ -97,11 +97,11 @@ class LoginGateTests(DashboardCase):
             mock_time.return_value = 1_000_000.0
             for _ in range(auth._MAX_ATTEMPTS):
                 self.client.post("/login", data={"password": "nope"})
-            resp = self.client.post("/login", data={"password": "testpass"})
+            resp = self.client.post("/login", data={"password": "testpass-123456"})
             self.assertIn(b"Too many attempts", resp.data)
 
             mock_time.return_value = 1_000_000.0 + auth._LOCKOUT_S + 1
-            resp = self.client.post("/login", data={"password": "testpass"})
+            resp = self.client.post("/login", data={"password": "testpass-123456"})
             self.assertEqual(resp.status_code, 302)
 
     def test_logout_requires_login_again(self):
