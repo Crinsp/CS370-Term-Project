@@ -26,6 +26,9 @@ $(BUILD)/profilecheck: src/profile/main.c $(PROFILE_SRCS) $(PROFILE_HDRS) | $(BU
 	$(CC) $(CFLAGS) -Isrc/profile -o $@ $(filter %.c,$^) $(LDLIBS)
 $(BUILD)/test_profile: $(PROFILE_SRCS) $(PROFILE_HDRS)
 $(BUILD)/test_profile: CFLAGS += -Isrc/profile
+# Analysis binary and test (rules further down, after ROLLUP_SRCS).
+BINS  += $(BUILD)/analysis
+TESTS += $(BUILD)/test_analysis $(BUILD)/test_analysis_daemon
 
 all: $(BINS)
 
@@ -55,6 +58,21 @@ $(BUILD)/test_rollup: LDLIBS += -lm
 # test_rollup_daemon runs the real rollup binary and decodes its rows with the library.
 $(BUILD)/test_rollup_daemon: $(ROLLUP_SRCS) $(ROLLUP_HDRS) $(BUILD)/rollup
 $(BUILD)/test_rollup_daemon: CFLAGS += -Isrc/rollup -Isrc/store -DROLLUP_BIN='"$(BUILD)/rollup"'
+# Analysis (docs/design/10-analysis.md): reads rollup rows and the active
+# profile, so it links both libraries; the tests link only analysis.c.
+ANALYSIS_SRCS := src/analysis/analysis.c
+ANALYSIS_HDRS := src/analysis/analysis.h
+$(BUILD)/analysis: $(ANALYSIS_SRCS) $(ANALYSIS_HDRS) $(ROLLUP_SRCS) $(ROLLUP_HDRS) \
+                   $(PROFILE_SRCS) $(PROFILE_HDRS)
+$(BUILD)/analysis: CFLAGS += -Isrc/analysis -Isrc/rollup -Isrc/store -Isrc/profile
+$(BUILD)/analysis: LDLIBS += -lm
+$(BUILD)/test_analysis: $(ANALYSIS_SRCS) $(ANALYSIS_HDRS)
+$(BUILD)/test_analysis: CFLAGS += -Isrc/analysis
+$(BUILD)/test_analysis: LDLIBS += -lm
+# test_analysis_daemon runs the real analysis binary on rows written with the rollup library.
+$(BUILD)/test_analysis_daemon: $(ROLLUP_SRCS) $(ROLLUP_HDRS) $(BUILD)/analysis
+$(BUILD)/test_analysis_daemon: CFLAGS += -Isrc/rollup -Isrc/store -DANALYSIS_BIN='"$(BUILD)/analysis"'
+$(BUILD)/test_analysis_daemon: LDLIBS += -lm
 # test_store runs the real store binary.
 $(BUILD)/test_store: src/store/seglog.h $(BUILD)/store
 $(BUILD)/test_store: CFLAGS += -Isrc/store -DSTORE_BIN='"$(BUILD)/store"'

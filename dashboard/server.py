@@ -8,6 +8,8 @@ only socket is the one this process listens on (CLAUDE.md).
 
 Data sources, both already built elsewhere and only read here:
   - live per-source status: dashboard/status.py  (hub's status.json)
+  - humidity prediction:    dashboard/prediction.py (analysis.json, from
+    the C analysis daemon); dashboard/charts.py draws it
   - history:                dashboard/api.py     (wraps tools/history.py)
   - profiles (target ranges): tools/profile.py    (wraps src/profile/, the
     C validator) -- the editor here writes real profiles; it does not
@@ -23,11 +25,11 @@ import socket
 import sys
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 
-from dashboard import advisory, api, auth, status
+from dashboard import advisory, api, auth, charts, prediction, status
 from tools import profile as pf
 
 NEW_PROFILE_TEMPLATE = """format=1
@@ -180,6 +182,11 @@ def create_app() -> Flask:
             return pf.read(profiles_dir(), active), None
         except pf.ProfileError as e:
             return None, str(e)
+
+    @app.template_filter("clock")
+    def clock(ts: float) -> str:
+        """Local wall-clock time, HH:MM, for "next mist around ..."."""
+        return datetime.fromtimestamp(ts).strftime("%H:%M")
 
     @app.context_processor
     def inject_tabs():
@@ -340,7 +347,9 @@ def create_app() -> Flask:
         advice = advisory.advise(fields, live_status)
         if fields is None and profile_error:
             advice = {**advice, "reason": profile_error}
-        return render_template("index.html", status=live_status, advice=advice)
+        return render_template("index.html", status=live_status, advice=advice,
+                               pred=prediction.read_prediction(), charts=charts,
+                               now=time.time())
 
     @app.route("/history")
     def history_page():

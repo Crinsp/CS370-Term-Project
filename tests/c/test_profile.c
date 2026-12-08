@@ -223,6 +223,47 @@ static void test_hours_and_enums(void)
     CHECK(rejects(MIN_OK "sunlight=unknown\n", "sunlight must be")); /* absent is the only unknown */
 }
 
+static void test_mist(void)
+{
+    struct profile p, q;
+    char buf[PROFILE_MAX_BYTES];
+    int n;
+
+    CHECK(parse(MIN_OK, &p) == 0 && !p.has_mist);
+    CHECK(parse(MIN_OK "mist_every_min=240\nmist_run_s=120\n", &p) == 0);
+    CHECK(p.has_mist && p.mist_every_min == 240 && p.mist_run_s == 120);
+    CHECK(parse(MIN_OK "mist_every_min=10\nmist_run_s=1\n", &p) == 0);
+    CHECK(parse(MIN_OK "mist_every_min=1440\nmist_run_s=3600\n", &p) == 0);
+
+    /* All-or-nothing, like the other optional groups. */
+    CHECK(rejects(MIN_OK "mist_every_min=240\n", "both be given or neither"));
+    CHECK(rejects(MIN_OK "mist_run_s=120\n", "both be given or neither"));
+
+    /* Whole numbers only, in range, no sign, no leading zero. */
+    CHECK(rejects(MIN_OK "mist_every_min=9\nmist_run_s=1\n", "mist_every_min"));
+    CHECK(rejects(MIN_OK "mist_every_min=1441\nmist_run_s=1\n", "mist_every_min"));
+    CHECK(rejects(MIN_OK "mist_every_min=240.0\nmist_run_s=1\n", "mist_every_min"));
+    CHECK(rejects(MIN_OK "mist_every_min=0240\nmist_run_s=1\n", "mist_every_min"));
+    CHECK(rejects(MIN_OK "mist_every_min=-240\nmist_run_s=1\n", "mist_every_min"));
+    CHECK(rejects(MIN_OK "mist_every_min=\nmist_run_s=1\n", "mist_every_min"));
+    CHECK(rejects(MIN_OK "mist_every_min=240\nmist_run_s=0\n", "mist_run_s"));
+    CHECK(rejects(MIN_OK "mist_every_min=240\nmist_run_s=3601\n", "mist_run_s"));
+    CHECK(rejects(MIN_OK "mist_every_min=240\nmist_run_s=12345\n", "mist_run_s"));
+    /* A mist that runs as long as the interval is not a schedule. */
+    CHECK(rejects(MIN_OK "mist_every_min=10\nmist_run_s=600\n", "shorter than the interval"));
+    CHECK(parse(MIN_OK "mist_every_min=10\nmist_run_s=599\n", &p) == 0);
+
+    /* Round trip. */
+    CHECK(parse(MIN_OK "mist_every_min=240\nmist_run_s=120\n", &p) == 0);
+    n = profile_serialize(&p, buf, sizeof(buf), err, sizeof(err));
+    CHECK(n > 0 && strstr(buf, "mist_every_min=240\nmist_run_s=120\n") != NULL);
+    CHECK(parse(buf, &q) == 0 && memcmp(&p, &q, sizeof(p)) == 0);
+
+    /* validate() catches a bad struct built by hand. */
+    p.mist_run_s = 0;
+    CHECK(profile_validate(&p, err, sizeof(err)) == -1);
+}
+
 static void test_text_fields(void)
 {
     struct profile p;
@@ -361,6 +402,7 @@ int main(void)
     test_structure_errors();
     test_numbers();
     test_hours_and_enums();
+    test_mist();
     test_text_fields();
     test_validate_struct();
     test_load_and_active();

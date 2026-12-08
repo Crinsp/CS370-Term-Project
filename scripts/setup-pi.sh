@@ -33,6 +33,14 @@ if ! sudo grep -q '^dtoverlay=dht11,gpiopin=4$' "$CONFIG"; then
 fi
 
 echo "== deploy target and user services"
+# Persistent journal: Pi OS ships Storage=volatile (RAM only, lost at reboot),
+# and the 48-hour soak's logs are a graded deliverable (README "Persistent logs").
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=1G\n' |
+    sudo tee /etc/systemd/journald.conf.d/50-cs370-persistent.conf >/dev/null
+sudo systemctl restart systemd-journald
+sudo journalctl --flush
+
 sudo mkdir -p /srv/cs370
 sudo chown "$USER:$USER" /srv/cs370
 # Lets deploy.sh run `systemctl --user` with nobody logged in.
