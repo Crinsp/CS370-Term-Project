@@ -41,6 +41,24 @@ print("CS370_DASHBOARD_SECRET=" + secrets.token_hex(32))' > "$DASH_ENV.tmp"
     echo "generated a dashboard password in $DASH_ENV on the Pi (not shown here)"
 fi
 
+# HTTPS for the dashboard on the home LAN (issue #96): a self-signed
+# certificate, made once with no network access and never overwritten
+# (browsers warn once, then remember the exception). The unit points
+# CS370_DASHBOARD_TLS_CERT/_KEY here. Both files are regenerated together if
+# either is missing.
+TLS_DIR="$HOME/.config/cs370/tls"
+if [ ! -f "$TLS_DIR/cert.pem" ] || [ ! -f "$TLS_DIR/key.pem" ]; then
+    mkdir -p "$TLS_DIR"
+    host="$(hostname)"
+    ( umask 077
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+          -subj "/CN=$host.local" -addext "subjectAltName=DNS:$host,DNS:$host.local" \
+          -keyout "$TLS_DIR/key.pem.tmp" -out "$TLS_DIR/cert.pem.tmp" 2>/dev/null
+      mv "$TLS_DIR/key.pem.tmp" "$TLS_DIR/key.pem"
+      mv "$TLS_DIR/cert.pem.tmp" "$TLS_DIR/cert.pem" )
+    echo "generated a self-signed dashboard certificate in $TLS_DIR"
+fi
+
 # Install, enable, restart and health-check every unit in systemd/ that
 # opts in with "# cs370-deploy: user". Fails the deploy if any is unhealthy.
 ./scripts/install-units.sh "$(pwd)" "$VENV"

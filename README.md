@@ -144,4 +144,6 @@ Every published release installs, enables, restarts and health-checks each unit 
 
 ### Dashboard password
 
-The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it: edit that file, then `systemctl --user restart cs370-dashboard`. Changing the password logs everyone out, because the session key is derived from it. A login lasts at most 12 hours. The dashboard is at `http://<pi-address>:8080`.
+The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it, log in and open **Password** in the dashboard menu, so no SSH is needed. Or edit that file, then `systemctl --user restart cs370-dashboard`. A new password must be at least 12 characters. Changing the password logs everyone out, because the session key is derived from it. A login lasts at most 12 hours.
+
+The dashboard is at **`https://<pi-address>:8080`** (#96). The first deploy makes a self-signed certificate in `~/.config/cs370/tls/` (no network needed), so each browser shows a warning the first time. Accept it once for that device. Plain `http://` no longer works on that port.
