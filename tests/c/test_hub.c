@@ -45,6 +45,7 @@ static int failures;
 static char base[] = "/tmp/cs370-test-hub-XXXXXX";
 static char run_dir[256]; /* short /tmp path, so the joins below always fit */
 static char hub_sock[PATH_MAX], store_sock[PATH_MAX], log_path[PATH_MAX];
+static char status_path[PATH_MAX], status_tmp_path[PATH_MAX];
 
 static void sleep_ms(int ms)
 {
@@ -62,6 +63,8 @@ static void use_run_dir(const char *name)
     snprintf(hub_sock, sizeof(hub_sock), "%s/%s", run_dir, CS370_HUB_SOCK);
     snprintf(store_sock, sizeof(store_sock), "%s/%s", run_dir, CS370_STORE_SOCK);
     snprintf(log_path, sizeof(log_path), "%s/hub.log", run_dir);
+    snprintf(status_path, sizeof(status_path), "%s/status.json", run_dir);
+    snprintf(status_tmp_path, sizeof(status_tmp_path), "%s/.status.json.tmp", run_dir);
 }
 
 static void finish_run_dir(int failures_before)
@@ -79,6 +82,8 @@ static void finish_run_dir(int failures_before)
     unlink(log_path);
     unlink(store_sock);
     unlink(hub_sock);
+    unlink(status_path);
+    unlink(status_tmp_path); /* in case a test stopped the hub mid-write */
     if (rmdir(run_dir) != 0)
         perror("rmdir run dir");
 }
@@ -298,6 +303,65 @@ static void close_all(int *fds, size_t n)
     for (size_t i = 0; i < n; i++)
         if (fds[i] >= 0)
             close(fds[i]);
+}
+
+/* A sealed record for an arbitrary source/flags combination (rec() above is
+ * fixed to a FAKE light record; the status.json tests need DHT records and
+ * MISSING ones too). Sets temp_c/rh or lux per cs370_record_valid()'s
+ * zero-fill rule unless flags has CS370_FLAG_MISSING. */
+static struct cs370_record make_record(uint32_t seq, uint8_t source, uint8_t flags)
+{
+    struct cs370_record r;
+
+    memset(&r, 0, sizeof(r));
+    r.mono_ns = 1000000000ull + seq;
+    r.seq = seq;
+    r.wall_s = 1761600000u;
+    r.source = source;
+    r.flags = flags;
+    if (!(flags & CS370_FLAG_MISSING)) {
+        if (source == CS370_SOURCE_DHT) {
+            r.temp_c = 250; /* 25.0 C */
+            r.rh = 550;     /* 55.0 %RH */
+        } else {
+            r.lux = 42.0f;
+        }
+    }
+    cs370_record_seal(&r);
+    return r;
+}
+
+static int read_status_file(char *buf, size_t cap)
+{
+    FILE *f = fopen(status_path, "r");
+    size_t n = 0;
+
+    if (!f)
+        return -1;
+    n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return 0;
+}
+
+static int status_has(const char *needle)
+{
+    char buf[2048];
+
+    if (read_status_file(buf, sizeof(buf)) != 0)
+        return 0;
+    return strstr(buf, needle) != NULL;
+}
+
+/* Waits up to ms for needle to appear in status.json. */
+static int wait_status(const char *needle, int ms)
+{
+    for (int i = 0; i < ms / 10; i++) {
+        if (status_has(needle))
+            return 1;
+        sleep_ms(10);
+    }
+    return 0;
 }
 
 /* How many unread records one SEQPACKET connection holds on this machine
@@ -957,6 +1021,257 @@ static void test_shutdown_queued(void)
     finish_run_dir(before);
 }
 
+/* At startup, before any client ever connects, status.json already exists
+ * and shows both sources dead (never sampled): null value, null age_s,
+ * suspect/fake both false. */
+static void test_status_startup(void)
+{
+    int before = failures;
+    pid_t pid = -1;
+
+    use_run_dir("status-startup");
+    pid = start_hub();
+    CHECK(pid > 0);
+    if (pid <= 0)
+        goto out;
+
+    CHECK(wait_status("\"generated_at\"", 2000));
+    CHECK(status_has("\"dht\":{\"state\":\"dead\""));
+    CHECK(status_has("\"light\":{\"state\":\"dead\""));
+    CHECK(status_has("\"age_s\":null"));
+    CHECK(status_has("\"value\":{\"temp_c\":null,\"rh\":null}"));
+    CHECK(status_has("\"value\":{\"lux\":null}"));
+    CHECK(!status_has("\"suspect\":true"));
+    CHECK(!status_has("\"fake\":true"));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    finish_run_dir(before);
+}
+
+/* A valid DHT record makes status.json show dht live with the record's
+ * value, while light (never sampled) stays dead. */
+static void test_status_live_value(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("status-live");
+    pid = start_hub();
+    fd = connect_hub();
+    CHECK(pid > 0 && fd >= 0);
+    if (pid <= 0 || fd < 0)
+        goto out;
+
+    struct cs370_record r = make_record(0, CS370_SOURCE_DHT, 0);
+    CHECK(cs370_send_record(fd, &r) == 0);
+
+    CHECK(wait_status("\"dht\":{\"state\":\"live\"", 2000));
+    CHECK(status_has("\"value\":{\"temp_c\":25.0,\"rh\":55.0}"));
+    CHECK(status_has("\"light\":{\"state\":\"dead\""));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
+    finish_run_dir(before);
+}
+
+/* docs/design/01-architecture.md: STALE fires the instant a source's
+ * connection closes, even if its last sample is still fresh -- it does not
+ * wait out the 3-period LIVE window. The last known value still shows,
+ * since STALE (unlike DEAD) is not "nothing to show". */
+static void test_status_disconnect_is_stale(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("status-disc");
+    pid = start_hub();
+    fd = connect_hub();
+    CHECK(pid > 0 && fd >= 0);
+    if (pid <= 0 || fd < 0)
+        goto out;
+
+    struct cs370_record r = make_record(0, CS370_SOURCE_DHT, 0);
+    CHECK(cs370_send_record(fd, &r) == 0);
+    CHECK(wait_status("\"dht\":{\"state\":\"live\"", 2000));
+
+    close(fd);
+    fd = -1;
+    CHECK(wait_log(" closed\n", 2000)); /* the hub noticed the close, not just the earlier connect */
+    CHECK(wait_status("\"dht\":{\"state\":\"stale\"", 2000));
+    CHECK(status_has("\"value\":{\"temp_c\":25.0,\"rh\":55.0}"));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
+    finish_run_dir(before);
+}
+
+/* A run of MISSING records does not refresh the LIVE window (it is not "a
+ * valid, non-MISSING sample"), so a source whose sensord keeps failing every
+ * read still goes stale and then dead on schedule even though its connection
+ * stays open the whole time. The DEAD/period thresholds are overridden so
+ * the test does not wait out the real 6 s/60 s defaults. */
+static void test_status_dead_after_timeout(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("status-dead");
+    /* The write cadence must shrink along with the thresholds: at the
+     * default 1 Hz, a status.json write could easily land a whole second
+     * after the LIVE window already closed, making the transition
+     * unobservable. */
+    setenv("CS370_HUB_STATUS_WRITE_NS", "20000000", 1); /* 20 ms */
+    setenv("CS370_HUB_DHT_PERIOD_NS", "50000000", 1);   /* 50 ms: LIVE window 150 ms */
+    setenv("CS370_HUB_DEAD_NS", "300000000", 1);         /* 300 ms */
+    pid = start_hub();
+    fd = connect_hub();
+    CHECK(pid > 0 && fd >= 0);
+    if (pid <= 0 || fd < 0)
+        goto out;
+
+    struct cs370_record r = make_record(0, CS370_SOURCE_DHT, 0);
+    CHECK(cs370_send_record(fd, &r) == 0);
+    CHECK(wait_status("\"dht\":{\"state\":\"live\"", 2000));
+
+    for (int i = 0; i < 5; i++) {
+        struct cs370_record m = make_record(1 + (uint32_t)i, CS370_SOURCE_DHT,
+                                            CS370_FLAG_MISSING);
+        CHECK(cs370_send_record(fd, &m) == 0);
+        sleep_ms(60);
+    }
+    CHECK(wait_status("\"dht\":{\"state\":\"dead\"", 2000));
+    CHECK(status_has("\"value\":{\"temp_c\":null,\"rh\":null}"));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
+    unsetenv("CS370_HUB_STATUS_WRITE_NS");
+    unsetenv("CS370_HUB_DHT_PERIOD_NS");
+    unsetenv("CS370_HUB_DEAD_NS");
+    finish_run_dir(before);
+}
+
+/* SUSPECT and FAKE pass straight through from the record's flags to
+ * status.json. */
+static void test_status_suspect_fake(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("status-flags");
+    pid = start_hub();
+    fd = connect_hub();
+    CHECK(pid > 0 && fd >= 0);
+    if (pid <= 0 || fd < 0)
+        goto out;
+
+    struct cs370_record r =
+        make_record(0, CS370_SOURCE_LIGHT, CS370_FLAG_SUSPECT | CS370_FLAG_FAKE);
+    CHECK(cs370_send_record(fd, &r) == 0);
+
+    CHECK(wait_status("\"light\":{\"state\":\"live\",\"suspect\":true,\"fake\":true", 2000));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
+    finish_run_dir(before);
+}
+
+/* The age-based half of STALE (docs/design/01-architecture.md): a source
+ * whose connection stays open the whole time still goes stale once its last
+ * good sample is older than 3 sample periods, distinct from
+ * test_status_disconnect_is_stale's connection-closed half of the same rule. */
+static void test_status_live_to_stale_by_age(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("status-age");
+    setenv("CS370_HUB_STATUS_WRITE_NS", "20000000", 1); /* 20 ms */
+    setenv("CS370_HUB_LIGHT_PERIOD_NS", "50000000", 1);  /* 50 ms: LIVE window 150 ms */
+    pid = start_hub();
+    fd = connect_hub();
+    CHECK(pid > 0 && fd >= 0);
+    if (pid <= 0 || fd < 0)
+        goto out;
+
+    struct cs370_record r = make_record(0, CS370_SOURCE_LIGHT, 0);
+    CHECK(cs370_send_record(fd, &r) == 0);
+    CHECK(wait_status("\"light\":{\"state\":\"live\"", 2000));
+
+    /* Still connected, nothing more sent: the sample just ages past the
+     * (overridden, tiny) LIVE window with no disconnect involved. */
+    CHECK(wait_status("\"light\":{\"state\":\"stale\"", 2000));
+    CHECK(status_has("\"value\":{\"lux\":42.000}"));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
+    unsetenv("CS370_HUB_STATUS_WRITE_NS");
+    unsetenv("CS370_HUB_LIGHT_PERIOD_NS");
+    finish_run_dir(before);
+}
+
+/* An invalid override (here 0, which env_override_u64 rejects same as an
+ * out-of-range value) is logged and the default is kept, same as
+ * src/store/main.c's env_override_u64 the hub's copy mirrors. */
+static void test_status_env_override_invalid(void)
+{
+    int before = failures;
+    pid_t pid = -1;
+
+    use_run_dir("status-badenv");
+    setenv("CS370_HUB_DEAD_NS", "0", 1);
+    pid = start_hub();
+    CHECK(pid > 0);
+    if (pid <= 0)
+        goto out;
+
+    CHECK(wait_log("hub: CS370_HUB_DEAD_NS=0 is not a number from 1 to", 2000));
+    /* Rejected but not fatal: the hub still comes up and keeps writing
+     * status.json on the (kept) default. */
+    CHECK(wait_status("\"generated_at\"", 2000));
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    unsetenv("CS370_HUB_DEAD_NS");
+    finish_run_dir(before);
+}
+
 /* An unusable run dir (group/other accessible) is a startup failure: exit 1
  * without creating hub.sock. */
 static void test_startup_failure(void)
@@ -995,6 +1310,13 @@ int main(void)
     test_client_nonblocking();
     test_accept_emfile();
     test_shutdown_queued();
+    test_status_startup();
+    test_status_live_value();
+    test_status_disconnect_is_stale();
+    test_status_dead_after_timeout();
+    test_status_suspect_fake();
+    test_status_live_to_stale_by_age();
+    test_status_env_override_invalid();
     test_startup_failure();
 
     if (rmdir(base) != 0)

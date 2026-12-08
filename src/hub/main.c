@@ -2,7 +2,9 @@
  * hub: accepts sensord clients on $CS370_RUN_DIR/hub.sock, validates every
  * record, and forwards the valid ones to the store on store.sock, holding up
  * to 256 records while the store is down (docs/DESIGN.md section 1, IPC
- * contract). Per-source liveness and status.json arrive in a later change.
+ * contract). Once a second it also replaces $CS370_RUN_DIR/status.json with
+ * each source's LIVE/STALE/DEAD state, last value, age and FAKE/SUSPECT
+ * flags (docs/design/01-architecture.md, "Liveness (hub), per source").
  *
  * Data flow:
  *   sensord clients --hub.sock--> validate --> bounded queue --store.sock--> store
@@ -34,6 +36,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,9 +72,43 @@
 #define REJECT_LOG_BURST   8
 #define REJECT_CLOSE_AFTER 16
 
+/* Liveness defaults (docs/design/01-architecture.md): LIVE is a valid,
+ * non-MISSING sample within 3 sample periods; DEAD is no valid sample for
+ * 60 s regardless of source. Each is a bounded env override (same idiom as
+ * src/store/main.c's CS370_RETENTION_DAYS) so tests do not wait 6 s/60 s of
+ * real time for a transition. */
+#define DEAD_NS_DEFAULT                (60ull * 1000000000ull)
+#define DHT_SAMPLE_PERIOD_NS_DEFAULT   (2ull * 1000000000ull)
+#define LIGHT_SAMPLE_PERIOD_NS_DEFAULT (500ull * NS_PER_MS)
+#define LIVE_PERIODS                   3
+/* status.json is replaced once a second by default (docs/design/
+ * 01-architecture.md); CS370_HUB_STATUS_WRITE_NS overrides it so a test can
+ * shrink it along with the LIVE/DEAD thresholds below -- otherwise a write
+ * could land up to a second after a tiny test threshold already passed,
+ * making the transition unobservable. */
+#define STATUS_WRITE_NS (1000ull * NS_PER_MS)
+/* Worst case is two source objects (state/suspect/fake/age_s/value, the
+ * longest being a STALE DHT entry with a 10-digit age) plus the envelope,
+ * well under 400 bytes; 1024 leaves generous headroom. */
+#define STATUS_JSON_BUFSZ 1024
+
 /* Fixed pollfd slots; the store (when connected) and the clients follow. */
 enum { SLOT_SIG, SLOT_LISTEN, SLOT_FIRST_DYNAMIC };
 #define POLL_MAX (SLOT_FIRST_DYNAMIC + 1 + MAX_CLIENTS)
+
+enum liveness { LIVE, STALE, DEAD };
+
+/* The most recent valid, non-MISSING sample for one source, plus the fields
+ * status.json needs. last_good_ns == 0 means never (its age_s is null; a
+ * real sample always has mono_ns > 0 on this system's boot time). Fields not
+ * meaningful for the source are left at their zero default and never read. */
+struct source_state {
+    uint64_t last_good_ns; /* CLOCK_MONOTONIC when it arrived */
+    int16_t  temp_c;       /* DHT only, degC x10 */
+    uint16_t rh;           /* DHT only, %RH x10 */
+    float    lux;          /* LIGHT only */
+    uint8_t  flags;        /* FAKE/SUSPECT bits of that sample */
+};
 
 /* All hub state. Every fd field is -1 when unset, so cleanup can close
  * whatever exists without tracking how far startup got. */
@@ -96,6 +133,12 @@ struct hub {
     uint64_t reject_suppressed;  /* rejects in it not printed */
     uint64_t accept_resume_ns;   /* listener left out of poll until then; 0 = polled */
     int accept_paused;           /* accept() is failing for lack of resources */
+    struct source_state sources[CS370_SOURCE_COUNT];
+    uint64_t next_status_ns;     /* when status.json is next due */
+    uint64_t status_write_ns;    /* how often it is rewritten */
+    uint64_t dead_ns;            /* DEAD threshold, both sources */
+    uint64_t sample_period_ns[CS370_SOURCE_COUNT]; /* LIVE window is 3x this */
+    char run_dir[PATH_MAX];
     char hub_path[PATH_MAX];
     char store_path[PATH_MAX];
 };
@@ -153,6 +196,28 @@ static int set_nonblock(int fd)
         return -1;
     }
     return 0;
+}
+
+/* Parses env as a decimal in [1, max] into *out. Unset, empty, zero,
+ * malformed or over max: logs a warning and leaves *out at the default, same
+ * idiom as src/store/main.c's env_override_u64 (here max guards the x3 LIVE
+ * window and the now+value additions from wrapping). */
+static void env_override_u64(const char *env_name, uint64_t max, uint64_t *out)
+{
+    const char *env = getenv(env_name);
+    unsigned long long v;
+    char *end;
+
+    if (!env || !*env)
+        return;
+    errno = 0;
+    v = strtoull(env, &end, 10);
+    if (errno != 0 || *end != '\0' || v == 0 || v > max) {
+        fprintf(stderr, "hub: %s=%s is not a number from 1 to %" PRIu64 ", using the default\n",
+                env_name, env, max);
+        return;
+    }
+    *out = v;
 }
 
 /* ------------------------------------------------------------------------
@@ -259,6 +324,169 @@ static int handle_signals(struct hub *h, uint64_t now)
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
         fprintf(stderr, "hub: read signal pipe: %s\n", strerror(errno));
     return stop;
+}
+
+/* 1 if some currently open client's last valid record was from source, i.e.
+ * its sensord is connected right now. Computed fresh from h->clients[]/
+ * h->last_source[] rather than tracked incrementally, so every client-close
+ * path (recv == 0, a hard recv error, the reject-streak close, POLLNVAL)
+ * reflects it with no extra bookkeeping to keep in step.
+ *
+ * Assumes one sensord connection reports at most one source for its whole
+ * lifetime (the IPC contract: one sensord binary per physical sensor). A
+ * connection that sent both sources would make whichever one is not its
+ * latest record look disconnected, dropping it to at least STALE. */
+static int source_connected(const struct hub *h, int source)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (h->clients[i] >= 0 && h->last_source[i] == source)
+            return 1;
+    return 0;
+}
+
+/* LIVE/STALE/DEAD for one source (docs/design/01-architecture.md). Never
+ * sampled is treated as DEAD: "no valid sample for 60 s" is vacuously true
+ * and status.json's null value/age_s convention is the same either way. DEAD
+ * (60 s with no valid sample) is checked first and overrides a disconnect,
+ * since it is the stronger claim; otherwise a source still counts as STALE
+ * the instant its connection closes even if its last sample is fresh, since
+ * nothing is left to vouch for it continuing to be accurate. */
+static enum liveness source_state_of(const struct hub *h, int source, uint64_t now)
+{
+    const struct source_state *s = &h->sources[source];
+
+    if (s->last_good_ns == 0 || now - s->last_good_ns >= h->dead_ns)
+        return DEAD;
+    if (now - s->last_good_ns >= LIVE_PERIODS * h->sample_period_ns[source] ||
+        !source_connected(h, source))
+        return STALE;
+    return LIVE;
+}
+
+/* Appends one snprintf'd chunk at buf[off] and returns the new offset, or
+ * (size_t)-1 on overflow (checked against cap) or if off is already
+ * (size_t)-1 (a prior append in the same chain already failed). Every
+ * status.json field goes through this, so append_source() and write_status()
+ * below read as a plain sequence of appends instead of a repeated
+ * n < 0 || (size_t)n >= cap - off check after each one. */
+static size_t append_fmt(char *buf, size_t cap, size_t off, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (off == (size_t)-1)
+        return (size_t)-1;
+    va_start(ap, fmt);
+    n = vsnprintf(buf + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - off)
+        return (size_t)-1;
+    return off + (size_t)n;
+}
+
+/* Appends one source's status.json object at buf[off] and returns the new
+ * offset, or (size_t)-1 on overflow (STATUS_JSON_BUFSZ is sized so this
+ * never happens; the caller treats it as "skip this write" rather than risk
+ * a truncated file). value/suspect/fake are shown only once the source has
+ * ever had a good sample and is not currently DEAD -- a dead or
+ * never-sampled source must never look like it has a current reading
+ * (CLAUDE.md). age_s stays populated as long as any good sample ever
+ * arrived, DEAD or not: how long ago it was last seen remains informative
+ * once the state field itself already says DEAD. */
+static size_t append_source(char *buf, size_t cap, size_t off, const char *name,
+                             const struct hub *h, int source, uint64_t now)
+{
+    const struct source_state *s = &h->sources[source];
+    enum liveness st = source_state_of(h, source, now);
+    int show = s->last_good_ns != 0 && st != DEAD;
+
+    off = append_fmt(buf, cap, off,
+                      "\"%s\":{\"state\":\"%s\",\"suspect\":%s,\"fake\":%s,\"age_s\":", name,
+                      st == LIVE ? "live" : st == STALE ? "stale" : "dead",
+                      show && (s->flags & CS370_FLAG_SUSPECT) ? "true" : "false",
+                      show && (s->flags & CS370_FLAG_FAKE) ? "true" : "false");
+    off = s->last_good_ns == 0
+              ? append_fmt(buf, cap, off, "null")
+              : append_fmt(buf, cap, off, "%.3f", (double)(now - s->last_good_ns) / 1e9);
+    if (source == CS370_SOURCE_DHT)
+        off = show ? append_fmt(buf, cap, off, ",\"value\":{\"temp_c\":%.1f,\"rh\":%.1f}}",
+                                 s->temp_c / 10.0, s->rh / 10.0)
+                   : append_fmt(buf, cap, off, ",\"value\":{\"temp_c\":null,\"rh\":null}}");
+    else
+        off = show ? append_fmt(buf, cap, off, ",\"value\":{\"lux\":%.3f}}", (double)s->lux)
+                   : append_fmt(buf, cap, off, ",\"value\":{\"lux\":null}}");
+    return off;
+}
+
+/* Atomically replaces $CS370_RUN_DIR/status.json: temp file in the same dir,
+ * fsync, rename, the same idiom as the store's and profile's atomic writes.
+ * A failure is logged and the previous file (if any) is left as is; the
+ * dashboard's own mtime staleness check (dashboard/status.py, 10 s) is what
+ * catches a status.json that stops being refreshed, so leaving a short gap
+ * here on a transient error is safe rather than something to retry harder. */
+static void write_status(struct hub *h, uint64_t now)
+{
+    char buf[STATUS_JSON_BUFSZ];
+    char path[PATH_MAX], tmp_path[PATH_MAX];
+    struct timespec ts;
+    size_t off;
+    int fd = -1, ok = 0;
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        fprintf(stderr, "hub: clock_gettime(REALTIME): %s\n", strerror(errno));
+        return;
+    }
+
+    off = append_fmt(buf, sizeof(buf), 0, "{\"generated_at\":%" PRIu64 ",\"sources\":{",
+                      (uint64_t)ts.tv_sec);
+    off = append_source(buf, sizeof(buf), off, "dht", h, CS370_SOURCE_DHT, now);
+    off = append_fmt(buf, sizeof(buf), off, ",");
+    off = append_source(buf, sizeof(buf), off, "light", h, CS370_SOURCE_LIGHT, now);
+    off = append_fmt(buf, sizeof(buf), off, "}}\n");
+    if (off == (size_t)-1) {
+        fprintf(stderr, "hub: status.json buffer too small, skipping write\n");
+        return;
+    }
+
+    if (snprintf(path, sizeof(path), "%s/status.json", h->run_dir) >= (int)sizeof(path) ||
+        snprintf(tmp_path, sizeof(tmp_path), "%s/.status.json.tmp", h->run_dir) >=
+            (int)sizeof(tmp_path)) {
+        fprintf(stderr, "hub: status.json path too long\n");
+        return;
+    }
+
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "hub: open %s: %s\n", tmp_path, strerror(errno));
+        goto out;
+    }
+    if (write(fd, buf, off) != (ssize_t)off) {
+        fprintf(stderr, "hub: write %s: %s\n", tmp_path, strerror(errno));
+        goto out;
+    }
+    if (fsync(fd) != 0) {
+        fprintf(stderr, "hub: fsync %s: %s\n", tmp_path, strerror(errno));
+        goto out;
+    }
+    close_fd(&fd, "status.json.tmp");
+    if (rename(tmp_path, path) != 0) {
+        fprintf(stderr, "hub: rename %s to %s: %s\n", tmp_path, path, strerror(errno));
+        goto out;
+    }
+    ok = 1;
+
+out:
+    close_fd(&fd, "status.json.tmp");
+    if (!ok && unlink(tmp_path) != 0 && errno != ENOENT)
+        fprintf(stderr, "hub: unlink %s: %s\n", tmp_path, strerror(errno));
+}
+
+/* Writes status.json and reschedules the next write, unconditionally: even a
+ * failed write (logged by write_status) must not stall the cadence. */
+static void status_tick(struct hub *h, uint64_t now)
+{
+    write_status(h, now);
+    h->next_status_ns = now + h->status_write_ns;
 }
 
 /* ------------------------------------------------------------------------
@@ -502,6 +730,18 @@ static void handle_client(struct hub *h, int slot, uint64_t now)
         }
         h->bad_streak[slot] = 0;
         h->last_source[slot] = r.source;
+        if (!(r.flags & CS370_FLAG_MISSING)) {
+            struct source_state *src = &h->sources[r.source];
+
+            src->last_good_ns = now;
+            src->flags = r.flags;
+            if (r.source == CS370_SOURCE_DHT) {
+                src->temp_c = r.temp_c;
+                src->rh = r.rh;
+            } else {
+                src->lux = r.lux;
+            }
+        }
         if (hub_queue_push(&h->q, &r))
             log_drops(h, now, 0);
         flush(h, now);
@@ -632,6 +872,8 @@ static int poll_timeout_ms(const struct hub *h, uint64_t now)
 {
     uint64_t next = h->next_heartbeat_ns;
 
+    if (h->next_status_ns < next)
+        next = h->next_status_ns;
     if (h->store_fd < 0 && h->next_connect_ns < next)
         next = h->next_connect_ns;
     if (h->accept_resume_ns && h->accept_resume_ns < next)
@@ -669,6 +911,7 @@ static int hub_run(struct hub *h)
     fprintf(stderr, "hub start listen=%s store=%s\n", h->hub_path, h->store_path);
     now = now_ns();
     heartbeat(h, now);
+    status_tick(h, now);
     store_try_connect(h, now);
 
     for (;;) {
@@ -711,6 +954,8 @@ static int hub_run(struct hub *h)
             store_try_connect(h, now);
         if (now >= h->next_heartbeat_ns)
             heartbeat(h, now);
+        if (now >= h->next_status_ns)
+            status_tick(h, now);
     }
 
     flush(h, now_ns()); /* best effort; the store may be slow or gone */
@@ -724,13 +969,12 @@ static int hub_run(struct hub *h)
  * ---------------------------------------------------------------------- */
 
 /* Puts h in its start state (every fd -1, empty queue, backoff at its
- * minimum) and resolves the hub.sock and store.sock paths from the run dir.
- * Returns 0, or -1 if the run dir is unusable (cs370_run_dir logs why, e.g.
- * a mode other than 0700). Opens no fds, so shutdown is safe after a failure. */
+ * minimum) and resolves the hub.sock, store.sock and status.json paths from
+ * the run dir. Returns 0, or -1 if the run dir is unusable (cs370_run_dir
+ * logs why, e.g. a mode other than 0700). Opens no fds, so shutdown is safe
+ * after a failure. */
 static int hub_init(struct hub *h)
 {
-    char dir[PATH_MAX];
-
     h->lfd = -1;
     h->store_fd = -1;
     for (int i = 0; i < MAX_CLIENTS; i++)
@@ -738,10 +982,21 @@ static int hub_init(struct hub *h)
     hub_queue_init(&h->q);
     cs370_backoff_reset(&h->backoff);
 
-    if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
-        cs370_sock_path(h->hub_path, sizeof(h->hub_path), dir, CS370_HUB_SOCK) != 0 ||
-        cs370_sock_path(h->store_path, sizeof(h->store_path), dir, CS370_STORE_SOCK) != 0)
+    if (cs370_run_dir(h->run_dir, sizeof(h->run_dir)) != 0 ||
+        cs370_sock_path(h->hub_path, sizeof(h->hub_path), h->run_dir, CS370_HUB_SOCK) != 0 ||
+        cs370_sock_path(h->store_path, sizeof(h->store_path), h->run_dir, CS370_STORE_SOCK) != 0)
         return -1;
+
+    h->status_write_ns = STATUS_WRITE_NS;
+    h->dead_ns = DEAD_NS_DEFAULT;
+    h->sample_period_ns[CS370_SOURCE_DHT] = DHT_SAMPLE_PERIOD_NS_DEFAULT;
+    h->sample_period_ns[CS370_SOURCE_LIGHT] = LIGHT_SAMPLE_PERIOD_NS_DEFAULT;
+    env_override_u64("CS370_HUB_STATUS_WRITE_NS", UINT64_MAX / 4, &h->status_write_ns);
+    env_override_u64("CS370_HUB_DEAD_NS", UINT64_MAX / 4, &h->dead_ns);
+    env_override_u64("CS370_HUB_DHT_PERIOD_NS", UINT64_MAX / 4,
+                      &h->sample_period_ns[CS370_SOURCE_DHT]);
+    env_override_u64("CS370_HUB_LIGHT_PERIOD_NS", UINT64_MAX / 4,
+                      &h->sample_period_ns[CS370_SOURCE_LIGHT]);
     return 0;
 }
 
