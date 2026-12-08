@@ -394,6 +394,26 @@ static int socket_capacity(void)
     return n;
 }
 
+/* The 48-hour soak needs memory in every heartbeat, not just event counts
+ * (src/common/rss.h). The existing heartbeat sscanf (below) already stops
+ * parsing before this field, so nothing else catches it silently being
+ * dropped without a dedicated check. */
+static void test_heartbeat_reports_rss(void)
+{
+    int before = failures;
+    pid_t pid = -1;
+
+    use_run_dir("heartbeat-rss");
+    pid = start_hub();
+    CHECK(pid > 0);
+    if (pid > 0) {
+        CHECK(wait_log("hub alive", 2000));
+        CHECK(log_has(" rss_kb="));
+    }
+    CHECK(stop_hub(pid) == 0);
+    finish_run_dir(before);
+}
+
 /* Store up from the start: records are forwarded unchanged, invalid ones are
  * rejected without dropping the client, two clients both get through, and
  * SIGTERM exits 0, unlinks hub.sock and closes the store connection. */
@@ -1243,6 +1263,84 @@ out:
     finish_run_dir(before);
 }
 
+/* log_state_change (src/hub/main.c) prints one "hub <source> state X -> Y"
+ * line whenever status_tick notices a transition, so a 48-hour soak's
+ * injected fault shows degradation and recovery as an explicit log line,
+ * not just something inferable from the client socket's own connect/close
+ * lines. The never-sampled starting state must not itself be logged as a
+ * fake transition, and a state that holds across several ticks must be
+ * logged exactly once, not once per tick. Thresholds are overridden so the
+ * full dead->live->stale->dead->live cycle fits in well under a second. */
+static void test_status_transition_log(void)
+{
+    int before = failures;
+    int fd = -1;
+    pid_t pid = -1;
+
+    use_run_dir("status-translog");
+    setenv("CS370_HUB_STATUS_WRITE_NS", "20000000", 1); /* 20 ms */
+    setenv("CS370_HUB_DHT_PERIOD_NS", "30000000", 1);   /* 30 ms: LIVE window 90 ms */
+    /* DEAD_NS wide of the LIVE window on purpose: the STALE period in
+     * between (DEAD_NS - 90 ms) has to survive a delayed status_tick
+     * under load or ASan without the hub skipping straight from live to
+     * dead, which would fail the live->stale check below for a timing
+     * reason that has nothing to do with log_state_change itself. */
+    setenv("CS370_HUB_DEAD_NS", "500000000", 1);         /* 500 ms */
+    pid = start_hub();
+    CHECK(pid > 0);
+    if (pid <= 0)
+        goto out;
+
+    CHECK(wait_status("\"dht\":{\"state\":\"dead\"", 2000));
+    CHECK(!log_has("hub dht state")); /* never-sampled start: nothing to log yet */
+
+    fd = connect_hub();
+    CHECK(fd >= 0);
+    if (fd < 0)
+        goto out;
+    struct cs370_record r = make_record(0, CS370_SOURCE_DHT, 0);
+    CHECK(cs370_send_record(fd, &r) == 0);
+    CHECK(wait_log("hub dht state dead -> live\n", 2000));
+
+    close(fd);
+    fd = -1;
+    CHECK(wait_log("hub dht state live -> stale\n", 2000));
+    CHECK(wait_log("hub dht state stale -> dead\n", 2000));
+
+    fd = connect_hub();
+    CHECK(fd >= 0);
+    if (fd < 0)
+        goto out;
+    /* wait_log only checks presence, which the first connect already
+     * satisfied -- wait for a second occurrence by count, the same idiom
+     * log_count's other callers use. */
+    int before_live = log_count("hub dht state dead -> live\n");
+    struct cs370_record r2 = make_record(1, CS370_SOURCE_DHT, 0);
+    CHECK(cs370_send_record(fd, &r2) == 0);
+    for (int i = 0; i < 200 && log_count("hub dht state dead -> live\n") <= before_live; i++)
+        sleep_ms(10);
+    CHECK(log_count("hub dht state dead -> live\n") > before_live);
+
+    /* Each transition logged exactly once, including the repeated
+     * dead->live across both connects -- not once per status_tick that
+     * still sees the same already-logged state. */
+    CHECK(log_count("hub dht state dead -> live\n") == 2);
+    CHECK(log_count("hub dht state live -> stale\n") == 1);
+    CHECK(log_count("hub dht state stale -> dead\n") == 1);
+    CHECK(stop_hub(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_hub(pid);
+    if (fd >= 0)
+        close(fd);
+    unsetenv("CS370_HUB_STATUS_WRITE_NS");
+    unsetenv("CS370_HUB_DHT_PERIOD_NS");
+    unsetenv("CS370_HUB_DEAD_NS");
+    finish_run_dir(before);
+}
+
 /* An invalid override (here 0, which env_override_u64 rejects same as an
  * out-of-range value) is logged and the default is kept, same as
  * src/store/main.c's env_override_u64 the hub's copy mirrors. */
@@ -1298,6 +1396,7 @@ int main(void)
         return 1;
     }
 
+    test_heartbeat_reports_rss();
     test_forward();
     test_reject_flood();
     test_store_late();
@@ -1316,6 +1415,7 @@ int main(void)
     test_status_dead_after_timeout();
     test_status_suspect_fake();
     test_status_live_to_stale_by_age();
+    test_status_transition_log();
     test_status_env_override_invalid();
     test_startup_failure();
 

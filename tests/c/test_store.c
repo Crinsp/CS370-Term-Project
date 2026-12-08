@@ -396,6 +396,37 @@ static void test_append_and_reject(void)
     finish_case(before);
 }
 
+/* The 48-hour soak needs memory in every heartbeat, not just event counts
+ * (src/common/rss.h). store_status() already stops parsing before this
+ * field (checked when it was added), so nothing catches it silently being
+ * dropped without a dedicated check. */
+static void test_heartbeat_reports_rss(void)
+{
+    int before = failures;
+    pid_t pid;
+    int fd;
+    struct store_status s;
+
+    use_case_dir("heartbeat-rss");
+    pid = start_store();
+    CHECK(pid > 0);
+    /* connect_store() only returns once store.sock exists, which (like
+     * every other test here relies on implicitly) cannot happen before
+     * install_signals() -- sending SIGUSR1 any earlier risks the window
+     * between execve() returning and the new image's own sigaction()
+     * call, where SIGUSR1's default action (terminate) still applies. */
+    fd = connect_store();
+    CHECK(fd >= 0);
+    if (pid > 0 && fd >= 0) {
+        CHECK(store_status(pid, &s) == 0);
+        CHECK(log_has(" rss_kb="));
+    }
+    if (fd >= 0)
+        close(fd);
+    CHECK(stop_store(pid) == 0);
+    finish_case(before);
+}
+
 /* Records already in the socket when SIGTERM arrives are still appended. */
 static void test_drain_on_sigterm(void)
 {
@@ -915,6 +946,7 @@ int main(void)
         return 1;
     }
 
+    test_heartbeat_reports_rss();
     test_append_and_reject();
     test_drain_on_sigterm();
     test_restart_new_segment();

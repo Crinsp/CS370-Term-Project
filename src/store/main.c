@@ -47,6 +47,7 @@
 
 #include "ipc.h"
 #include "record.h"
+#include "rss.h"
 #include "seglog.h"
 
 /* ------------------------------------------------------------------------
@@ -268,10 +269,10 @@ static void heartbeat(struct store *s, uint64_t now)
 {
     fprintf(stderr,
             "store alive hub=%s appended=%" PRIu64 " rejected=%" PRIu64
-            " unstored=%" PRIu64 " unsynced=%u state=%s segment=%s\n",
+            " unstored=%" PRIu64 " unsynced=%u state=%s segment=%s rss_kb=%ld\n",
             s->hub_fd >= 0 ? "up" : "down", s->log.appended, s->rejected, s->unstored,
             s->log.unsynced, seglog_state_name(s->log.state),
-            s->seg_name[0] ? s->seg_name : "none");
+            s->seg_name[0] ? s->seg_name : "none", cs370_rss_kb());
     s->next_heartbeat_ns = now + HEARTBEAT_NS;
 }
 

@@ -249,6 +249,36 @@ static int wait_dropped(pid_t pid, uint64_t min)
     return 0;
 }
 
+/* The 48-hour soak needs memory in every heartbeat, not just event counts
+ * (src/common/rss.h). sensord_status()'s sscanf (above) already stops
+ * parsing before this field, so nothing else catches it silently being
+ * dropped without a dedicated check. No hub needed: the heartbeat reports
+ * hub=down either way. */
+static void test_heartbeat_reports_rss(void)
+{
+    int before = failures;
+    pid_t pid = -1;
+    struct sensord_status s;
+
+    use_run_dir("heartbeat-rss");
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    /* "sensord dht start" is the first line sensord_run() prints, and
+     * main() only reaches sensord_run() after install_signals() already
+     * succeeded -- sending SIGUSR1 any earlier risks the window between
+     * execve() returning and the new image's own sigaction() call, where
+     * SIGUSR1's default action (terminate) still applies. */
+    for (int i = 0; i < 200 && !log_has("sensord dht start"); i++)
+        sleep_ms(10);
+    CHECK(log_has("sensord dht start"));
+    if (pid > 0) {
+        CHECK(sensord_status(pid, &s) == 0);
+        CHECK(log_has(" rss_kb="));
+    }
+    CHECK(stop_sensord(pid) == 0);
+    finish_run_dir(before);
+}
+
 /* The hub is up from the start: every record received is valid, carries
  * FAKE, has the right source, and seq is consecutive from 0. light runs
  * fast enough (2 Hz) that a short test sees several of them. */
@@ -1084,6 +1114,7 @@ int main(void)
         return 1;
     }
 
+    test_heartbeat_reports_rss();
     test_fake_light_valid_and_consecutive();
     test_fake_dht_valid_and_rate();
     test_hub_absent_then_appears();
