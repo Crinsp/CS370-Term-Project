@@ -23,7 +23,8 @@
  * Free text is valid UTF-8 with no control characters.
  *
  * Optional groups are all-or-nothing: night_* (4 keys), ac_* (2 keys),
- * lamp_* (2 keys). An absent group means "not provided", never zero.
+ * lamp_* (2 keys), mist_* (2 keys). An absent group means "not provided",
+ * never zero.
  */
 
 #define PROFILE_MAX_BYTES    4096
@@ -59,6 +60,10 @@ struct profile {
 
     int has_lamp;               /* lamp_* given (both) */
     uint8_t lamp_on_hour, lamp_off_hour; /* local hour 0..23, on != off */
+
+    int has_mist;               /* mist_* given (both); the keeper's humidifier schedule */
+    uint16_t mist_every_min;    /* minutes between mist starts, 10..1440 */
+    uint16_t mist_run_s;        /* seconds each mist runs, 1..3600, < the interval */
 };
 
 /* Checks every field of p (the same rules the parser applies). 0 if valid;
