@@ -82,6 +82,15 @@ def _safe_next(dest: str | None) -> str:
     return dest
 
 
+def _normalize_newlines(text: str) -> str:
+    """A browser's <textarea> is required by the HTML spec to submit its
+    value with CRLF line endings regardless of the user's OS, but the C
+    validator (src/profile/profile.c) rejects a bare CR as a malformed
+    file. Without this, saving or editing a profile through the web form
+    is rejected every time, on every browser -- not an edge case."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _strip_port(host: str) -> str:
     """'name:8080' -> 'name', '[::1]:8080' -> '::1'; a bare IPv6 literal is
     returned as is."""
@@ -345,7 +354,7 @@ def create_app() -> Flask:
     @app.route("/profiles", methods=["POST"])
     def profiles_create():
         name = request.form.get("name", "")
-        text = request.form.get("text", "")
+        text = _normalize_newlines(request.form.get("text", ""))
         if name in pf.list_profiles(profiles_dir()):
             return render_template("profile_form.html", name=name, text=text, is_new=True,
                                     error=f"A profile named {name!r} already exists. "
@@ -359,7 +368,7 @@ def create_app() -> Flask:
 
     @app.route("/profiles/<name>", methods=["POST"])
     def profiles_save(name):
-        text = request.form.get("text", "")
+        text = _normalize_newlines(request.form.get("text", ""))
         try:
             pf.save(profiles_dir(), name, text)
         except pf.ProfileError as e:

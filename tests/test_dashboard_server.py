@@ -350,6 +350,32 @@ class ProfileRoutesTests(DashboardCase):
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn(b">gecko1<", resp.data)
 
+    def test_crlf_textarea_submission_is_accepted_not_rejected(self):
+        # Every browser's <textarea> submits CRLF line endings regardless
+        # of OS (the HTML spec requires it); the C validator rejects a
+        # bare CR. Without normalizing this server-side, every real
+        # browser save/edit of a profile fails, every time.
+        self.login()
+        crlf_text = MIN_OK.replace("\n", "\r\n")
+        resp = self.client.post("/profiles",
+                                 data={"name": "gecko1", "text": crlf_text,
+                                       "csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 302)
+
+        resp = self.client.get("/profiles/gecko1/edit")
+        self.assertIn(b"target_rh_min=40", resp.data)
+
+    def test_crlf_textarea_submission_is_accepted_on_edit_too(self):
+        self.login()
+        self.client.post("/profiles",
+                          data={"name": "gecko1", "text": MIN_OK, "csrf_token": self.csrf()})
+        edited = MIN_OK.replace("target_rh_min=40", "target_rh_min=35").replace("\n", "\r\n")
+        resp = self.client.post("/profiles/gecko1",
+                                 data={"text": edited, "csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 302)
+        resp = self.client.get("/profiles/gecko1/edit")
+        self.assertIn(b"target_rh_min=35", resp.data)
+
     def test_invalid_profile_text_is_rejected_with_message_shown(self):
         self.login()
         bad = MIN_OK + "sunlight=blazing\n"
