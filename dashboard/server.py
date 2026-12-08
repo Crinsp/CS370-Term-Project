@@ -14,6 +14,7 @@ Data sources, both already built elsewhere and only read here:
     (yet) pre-fill one from a species preset table, which does not exist
     yet (docs/design/09-profiles.md: "Species presets: next change").
 """
+import hashlib
 import hmac
 import ipaddress
 import os
@@ -35,6 +36,23 @@ target_temp_max=30
 """
 
 CSRF_KEY = "csrf_token"
+LOGIN_AT_KEY = "login_at"
+
+# Issue #92: a captured session cookie must not stay valid for Flask's
+# default 31 days. Flask's PERMANENT_SESSION_LIFETIME alone slides forward
+# on every request, so require_login also enforces an absolute cap from
+# the moment of login.
+SESSION_LIFETIME_S = 12 * 3600
+
+
+def _derive_key(secret: str | bytes, password: str) -> bytes:
+    """The session-signing key: HMAC-SHA256(secret, password). Issue #92:
+    because the key depends on the password, changing the password (and
+    restarting, or the in-app change) invalidates every existing session,
+    including any captured cookie."""
+    if isinstance(secret, str):
+        secret = secret.encode("utf-8")
+    return hmac.new(secret, password.encode("utf-8"), hashlib.sha256).digest()
 
 
 def _safe_next(dest: str | None) -> str:
@@ -90,18 +108,21 @@ def host_allowed(host: str, names: set[str]) -> bool:
 
 def create_app() -> Flask:
     app = Flask(__name__)
-    # A fixed secret invalidates every session on restart (nobody stays
+    # Raises auth.ConfigError at startup if no password is set -- see
+    # dashboard/auth.py: an unconfigured dashboard must refuse to run, not
+    # come up open on the LAN.
+    password = auth.configured_password()
+    # A random secret invalidates every session on restart (nobody stays
     # logged in across a service restart); CS370_DASHBOARD_SECRET lets an
-    # operator keep sessions alive across restarts if they want to.
-    app.secret_key = os.environ.get("CS370_DASHBOARD_SECRET") or os.urandom(32)
+    # operator keep sessions alive across restarts if they want to. Either
+    # way the key also depends on the password (_derive_key, issue #92).
+    app.secret_key = _derive_key(os.environ.get("CS370_DASHBOARD_SECRET") or os.urandom(32),
+                                 password)
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(seconds=SESSION_LIFETIME_S)
     # Lax blocks a cross-site <form> POST (another site's page submitting to
     # this one) from carrying the session cookie at all; the per-request
     # CSRF token below is the primary defense, this is belt-and-suspenders.
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-    # Raises auth.ConfigError at startup if no password is set -- see
-    # dashboard/auth.py: an unconfigured dashboard must refuse to run, not
-    # come up open on the LAN.
-    auth.configured_password()
 
     def profiles_dir() -> str:
         return pf.default_profiles_dir()
@@ -120,6 +141,10 @@ def create_app() -> Flask:
         if request.endpoint in ("login", "static"):
             return None
         if not session.get(auth.SESSION_KEY):
+            return redirect(url_for("login", next=_safe_next(request.path)))
+        login_at = session.get(LOGIN_AT_KEY)
+        if not isinstance(login_at, int) or time.time() - login_at > SESSION_LIFETIME_S:
+            session.clear()
             return redirect(url_for("login", next=_safe_next(request.path)))
         # A per-session token, embedded by every template as a hidden
         # field; generated here (for every request, not just POST) so a
@@ -170,6 +195,7 @@ def create_app() -> Flask:
                 error = f"Too many attempts. Try again in {wait:.0f}s."
             elif ok:
                 session[auth.SESSION_KEY] = True
+                session[LOGIN_AT_KEY] = int(time.time())
                 return redirect(_safe_next(request.args.get("next")))
             else:
                 error = "Wrong password."
@@ -179,6 +205,7 @@ def create_app() -> Flask:
     def logout():
         session.pop(auth.SESSION_KEY, None)
         session.pop(CSRF_KEY, None)
+        session.pop(LOGIN_AT_KEY, None)
         return redirect(url_for("login"))
 
     @app.route("/")
