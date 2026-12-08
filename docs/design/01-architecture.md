@@ -16,7 +16,7 @@ flowchart TB
     HUB[hub, E<br/>validate CRC/size/source<br/>LIVE/STALE/DEAD, fuse<br/>1 thread]
     STORE[store, D<br/>append-only 32 B CRC records<br/>fdatasync batching<br/>1 thread]
     LOG[(log segments<br/>SD card, 14-day retention)]
-    AN[analysis<br/>drift model, owner TBD]
+    AN[analysis<br/>mist dry-down model, owner Gerritt<br/>section 10]
     DASH[dashboard<br/>LAN HTTP, read-only]
   end
   BROWSER[browser on LAN]
@@ -29,9 +29,9 @@ flowchart TB
   SD -- "SEQPACKET, 0.5 rec/s, 16 B/s" --> HUB
   HUB -- "2.5 rec/s, 80 B/s" --> STORE
   STORE -- "80 B/s, fsync at most 5 s" --> LOG
-  HUB -- "status.json 1 Hz" --> AN
+  LOG -- "rollup rows, per minute" --> AN
   HUB -- "status.json 1 Hz" --> DASH
-  AN -- "about 1 Hz, format TBD" --> DASH
+  AN -- "analysis.json, once a minute" --> DASH
   DASH -- "HTTP, per request" --> BROWSER
 ```
 
