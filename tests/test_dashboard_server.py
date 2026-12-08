@@ -329,6 +329,16 @@ class IndexPageTests(DashboardCase):
                           data={"name": "gecko1", "text": text, "csrf_token": self.csrf()})
         self.client.post("/profiles/gecko1/activate", data={"csrf_token": self.csrf()})
 
+    def _recommendation_html(self, resp) -> bytes:
+        """Just the Recommendation card's own markup -- the sensor cards
+        below it also render badge-fake/badge-suspect, so asserting
+        against the whole page would pass even if the card itself dropped
+        a badge."""
+        html = resp.data
+        start = html.index(b"<h2>Recommendation</h2>")
+        end = html.index(b'<div class="card">', start)
+        return html[start:end]
+
     def test_shows_unavailable_banner_with_no_status_json(self):
         self.login()
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -351,8 +361,9 @@ class IndexPageTests(DashboardCase):
         self._write_status()
         resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
-        self.assertIn(b"40-60", resp.data)
-        self.assertIn(b"within range", resp.data)
+        card = self._recommendation_html(resp)
+        self.assertIn(b"40.0-60.0", card)
+        self.assertIn(b"within range", card)
 
     def test_dead_dht_explains_why_rather_than_just_saying_unknown(self):
         self.login()
@@ -360,8 +371,29 @@ class IndexPageTests(DashboardCase):
         self._write_status(dht={"state": "dead", "suspect": False, "fake": False,
                                  "age_s": None, "value": {"temp_c": None, "rh": None}})
         resp = self.client.get("/")
-        self.assertIn(b"unknown", resp.data)
-        self.assertIn(b"has not reported in too long to trust", resp.data)
+        card = self._recommendation_html(resp)
+        self.assertIn(b"unknown", card)
+        self.assertIn(b"has not reported in too long to trust", card)
+
+    def test_stale_dht_explains_why_on_the_recommendation(self):
+        self.login()
+        self._activate_profile()
+        self._write_status(dht={"state": "stale", "suspect": False, "fake": False,
+                                 "age_s": 30.0, "value": {"temp_c": 26.0, "rh": 60.0}})
+        resp = self.client.get("/")
+        card = self._recommendation_html(resp)
+        self.assertIn(b"unknown", card)
+        self.assertIn(b"last sample is too old to trust", card)
+
+    def test_suspect_dht_explains_why_on_the_recommendation(self):
+        self.login()
+        self._activate_profile()
+        self._write_status(dht={"state": "live", "suspect": True, "fake": False,
+                                 "age_s": 1.0, "value": {"temp_c": 26.0, "rh": 60.0}})
+        resp = self.client.get("/")
+        card = self._recommendation_html(resp)
+        self.assertIn(b"unknown", card)
+        self.assertIn(b"failed a plausibility check", card)
 
     def test_fake_dht_value_shows_a_fake_badge_on_the_recommendation(self):
         self.login()
@@ -369,7 +401,7 @@ class IndexPageTests(DashboardCase):
         self._write_status(dht={"state": "live", "suspect": False, "fake": True, "age_s": 1.0,
                                  "value": {"temp_c": 26.0, "rh": 50.0}})
         resp = self.client.get("/")
-        self.assertIn(b"FAKE", resp.data)
+        self.assertIn(b"FAKE", self._recommendation_html(resp))
 
     def test_risk_note_is_shown_for_bright_light_with_direct_sunlight(self):
         self.login()
@@ -377,7 +409,17 @@ class IndexPageTests(DashboardCase):
         self._write_status(light={"state": "live", "suspect": False, "fake": False,
                                    "age_s": 0.5, "value": {"lux": 5000.0}})
         resp = self.client.get("/")
-        self.assertIn(b"evaporation", resp.data)
+        self.assertIn(b"evaporation", self._recommendation_html(resp))
+
+    def test_fake_light_reading_shows_a_fake_badge_on_the_risk_note(self):
+        self.login()
+        self._activate_profile(MIN_OK + "sunlight=direct\n")
+        self._write_status(light={"state": "live", "suspect": False, "fake": True,
+                                   "age_s": 0.5, "value": {"lux": 5000.0}})
+        resp = self.client.get("/")
+        card = self._recommendation_html(resp)
+        self.assertIn(b"evaporation", card)
+        self.assertIn(b"FAKE", card)
 
     def test_unreadable_active_profile_shows_the_specific_reason_not_the_generic_one(self):
         # advise() itself cannot tell "no active profile" apart from "the
@@ -392,7 +434,21 @@ class IndexPageTests(DashboardCase):
             f.write("not a valid profile file at all\n")
         resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
-        self.assertNotIn(b"No active profile is set", resp.data)
+        card = self._recommendation_html(resp)
+        self.assertNotIn(b"No active profile is set", card)
+        self.assertIn(b"line 1: expected key=value", card)
+
+    def test_unreadable_profiles_directory_shows_its_own_reason(self):
+        self.login()
+        self._write_status()
+        profiles_dir = os.path.join(self._tmp.name, "profiles")
+        os.makedirs(profiles_dir, exist_ok=True)
+        with mock.patch("tools.profile.list_profiles",
+                         side_effect=pf.ProfileError("cannot read the profiles directory")):
+            resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        card = self._recommendation_html(resp)
+        self.assertIn(b"The profiles directory could not be read.", card)
 
 
 class ApiHistoryRouteTests(DashboardCase):

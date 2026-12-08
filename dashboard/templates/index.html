@@ -15,34 +15,40 @@
     {% if not advice.available %}
       <p>{{ advice.reason }}</p>
     {% else %}
+      {# rh_value and temp_value are None for the same reason -- both come
+         from the same DHT reading (dashboard/advisory.py's dht_trustworthy)
+         -- so one shared explanation covers both lines, rather than the
+         temperature line saying only "unknown" with no reason. #}
+      {% set dht_reason = none %}
+      {% if advice.dht_state == "dead" %}
+        {% set dht_reason = "the sensor has not reported in too long to trust." %}
+      {% elif advice.dht_state == "stale" %}
+        {% set dht_reason = "the last sample is too old to trust." %}
+      {% elif advice.dht_suspect %}
+        {% set dht_reason = "the latest value failed a plausibility check." %}
+      {% endif %}
       <p>
         Humidity target:
-        {{ "%.0f-%.0f"|format(advice.target_rh[0], advice.target_rh[1]) if advice.target_rh else "not set" }}%
+        {{ "%.1f-%.1f"|format(advice.target_rh[0], advice.target_rh[1]) if advice.target_rh else "not set" }}%
         &nbsp; current:
         {% if advice.rh_value is not none %}
           {{ "%.1f"|format(advice.rh_value) }}%
           <span class="verdict-{{ advice.rh_verdict }}">{{ advice.rh_verdict|replace("_", " ") }}</span>
           {% if advice.rh_fake %}<span class="badge-fake">FAKE</span>{% endif %}
-        {% elif advice.dht_state == "dead" %}
-          <span class="verdict-unknown">unknown</span> -- the sensor has not reported in too long to trust.
-        {% elif advice.dht_state == "stale" %}
-          <span class="verdict-unknown">unknown</span> -- the last sample is too old to trust.
-        {% elif advice.dht_suspect %}
-          <span class="verdict-unknown">unknown</span> -- the latest value failed a plausibility check.
         {% else %}
-          <span class="verdict-unknown">unknown</span>
+          <span class="verdict-unknown">unknown</span>{% if dht_reason %} -- {{ dht_reason }}{% endif %}
         {% endif %}
       </p>
       <p>
         Temperature target:
-        {{ "%.0f-%.0f"|format(advice.target_temp[0], advice.target_temp[1]) if advice.target_temp else "not set" }} &deg;C
+        {{ "%.1f-%.1f"|format(advice.target_temp[0], advice.target_temp[1]) if advice.target_temp else "not set" }} &deg;C
         &nbsp; current:
         {% if advice.temp_value is not none %}
           {{ "%.1f"|format(advice.temp_value) }} &deg;C
           <span class="verdict-{{ advice.temp_verdict }}">{{ advice.temp_verdict|replace("_", " ") }}</span>
           {% if advice.temp_fake %}<span class="badge-fake">FAKE</span>{% endif %}
         {% else %}
-          <span class="verdict-unknown">unknown</span>
+          <span class="verdict-unknown">unknown</span>{% if dht_reason %} -- {{ dht_reason }}{% endif %}
         {% endif %}
       </p>
       {% if advice.risk_note %}
