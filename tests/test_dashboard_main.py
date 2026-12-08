@@ -109,6 +109,8 @@ class RunningProcessTests(unittest.TestCase):
     def test_heartbeat_within_60s_of_start(self):
         line = _wait_for_line(self.proc.stdout, timeout=10)
         self.assertIn("dashboard alive", line)
+        # 48h soak: memory in every heartbeat, not just event counts.
+        self.assertIn("rss_kb=", line)
 
     def test_sigusr1_prints_a_heartbeat_now(self):
         _wait_for_line(self.proc.stdout, timeout=10)  # the start-up one

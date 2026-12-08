@@ -371,20 +371,22 @@ static const char *liveness_name(enum liveness st)
     return st == LIVE ? "live" : st == STALE ? "stale" : "dead";
 }
 
-/* Logs a source's LIVE/STALE/DEAD transition the moment status_tick notices
- * it, so a 48-hour log shows degradation and recovery as an explicit line,
- * not just something inferable from a client socket closing and reopening
- * (already logged separately, but a STALE->DEAD transition with the socket
- * still open, or waiting out the DEAD threshold before a reconnect, has no
- * other visible line). The first tick after startup only records the
- * state: nothing actually changed from an unknown starting point, so there
- * is nothing to log yet. */
-static void log_state_change(struct hub *h, int source, const char *name, uint64_t now)
+static const char *source_name(int source)
+{
+    static const char *const names[CS370_SOURCE_COUNT] = {"dht", "light"};
+    return names[source];
+}
+
+/* Logs a source's LIVE/STALE/DEAD transition when status_tick notices one,
+ * so degradation and recovery are an explicit log line, not just inferable
+ * from a client socket closing/reopening (logged separately). The first
+ * tick after startup only records a baseline; nothing has changed yet. */
+static void log_state_change(struct hub *h, int source, uint64_t now)
 {
     enum liveness st = source_state_of(h, source, now);
 
     if (h->state_known[source] && st != h->logged_state[source])
-        fprintf(stderr, "hub %s state %s -> %s\n", name,
+        fprintf(stderr, "hub %s state %s -> %s\n", source_name(source),
                 liveness_name(h->logged_state[source]), liveness_name(st));
     h->logged_state[source] = st;
     h->state_known[source] = 1;
@@ -512,8 +514,8 @@ out:
  * failed write (logged by write_status) must not stall the cadence. */
 static void status_tick(struct hub *h, uint64_t now)
 {
-    log_state_change(h, CS370_SOURCE_DHT, "dht", now);
-    log_state_change(h, CS370_SOURCE_LIGHT, "light", now);
+    log_state_change(h, CS370_SOURCE_DHT, now);
+    log_state_change(h, CS370_SOURCE_LIGHT, now);
     write_status(h, now);
     h->next_status_ns = now + h->status_write_ns;
 }
