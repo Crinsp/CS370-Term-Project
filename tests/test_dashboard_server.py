@@ -219,5 +219,35 @@ class ProfileRoutesTests(DashboardCase):
         self.assertEqual(resp.status_code, 302)
 
 
+class SecurityHeaderTests(DashboardCase):
+    """Issue #85: every response forbids framing (clickjacking: another
+    site's page loading /profiles in an invisible iframe and steering a
+    logged-in user's clicks), plus nosniff and a same-origin referrer."""
+
+    EXPECTED = {
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "same-origin",
+    }
+
+    def assert_headers(self, resp):
+        for name, value in self.EXPECTED.items():
+            self.assertEqual(resp.headers.get(name), value, f"{name} on {resp.request.path}")
+
+    def test_login_page(self):
+        self.assert_headers(self.client.get("/login"))
+
+    def test_redirect_to_login(self):
+        resp = self.client.get("/profiles", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+        self.assert_headers(resp)
+
+    def test_authenticated_pages(self):
+        self.login()
+        for path in ("/", "/profiles", "/history", "/api/history?metric=rh"):
+            self.assert_headers(self.client.get(path))
+
+
 if __name__ == "__main__":
     unittest.main()
