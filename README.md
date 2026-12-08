@@ -146,3 +146,48 @@ Every published release installs, enables, restarts and health-checks each unit 
 The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it, log in and open **Password** in the dashboard menu, so no SSH is needed. Or edit that file, then `systemctl --user restart cs370-dashboard`. A new password must be at least 12 characters. Changing the password logs everyone out, because the session key is derived from it. A login lasts at most 12 hours.
 
 The dashboard is at **`https://<pi-address>:8080`** (#96). The first deploy makes a self-signed certificate in `~/.config/cs370/tls/` (no network needed), so each browser shows a warning the first time. Accept it once for that device. Plain `http://` no longer works on that port. It answers to the Pi's IP addresses, its hostname, `<hostname>.local` and its Tailscale `*.ts.net` name. Any other `Host` gets a 400, which blocks DNS rebinding (#93). To reach it under another name, add `CS370_DASHBOARD_HOSTS=name1,name2` to `dashboard.env` and restart the unit.
+
+## Securing the Pi
+
+Most of this is OS configuration, not repo code, so it isn't applied by a release. Do it once after `setup-pi.sh`, and again after rebuilding the Pi. The threat model is LAN + Tailscale only: the Pi is never exposed to the internet, and GitHub (the deploy path) is the main remote way in.
+
+- [ ] **SSH: keys only.** First check that your key logs you in (`ssh -o PasswordAuthentication=no gerritt@piewing`). Then:
+  ```sh
+  echo 'PasswordAuthentication no' | sudo tee /etc/ssh/sshd_config.d/10-keys-only.conf
+  sudo systemctl reload ssh
+  ```
+- [ ] **sudo asks for a password.** Pi OS gives the first user passwordless sudo. Make sure you know the account's password (`passwd`), then `sudo rm /etc/sudoers.d/010_pi-nopasswd`.
+- [ ] **Firewall.** The dashboard (8080) is reachable from the home LAN and Tailscale only, and SSH (22) from Tailscale only. Replace `192.168.1.0/24` with your LAN subnet (`ip -4 addr show wlan0`). Apply it **from a Tailscale SSH session**, or a LAN session gets cut off.
+  ```sh
+  sudo apt-get install -y nftables
+  sudo tee /etc/nftables.conf >/dev/null <<'NFT'
+  #!/usr/sbin/nft -f
+  flush ruleset
+  table inet filter {
+    chain input {
+      type filter hook input priority 0; policy drop;
+      iif lo accept
+      ct state established,related accept
+      ip protocol icmp accept
+      ip6 nexthdr ipv6-icmp accept
+      udp dport 41641 accept                              # Tailscale direct connections
+      ip saddr 192.168.1.0/24 udp dport 5353 accept       # mDNS, for piewing.local
+      ip saddr 192.168.1.0/24 tcp dport 8080 accept       # dashboard on the LAN
+      iifname "tailscale0" tcp dport { 22, 8080 } accept  # SSH and dashboard over Tailscale
+    }
+  }
+  NFT
+  sudo systemctl enable --now nftables
+  ```
+- [ ] **Security updates install themselves:** `sudo apt-get install -y unattended-upgrades` (on by default once installed; check `/etc/apt/apt.conf.d/20auto-upgrades`).
+- [ ] **Tailscale ACLs.** In the admin console, allow only the end user's and the team's devices to reach the Pi, for example:
+  ```json
+  {"acls": [{"action": "accept", "src": ["group:koba"], "dst": ["tag:piewing:22,8080"]}]}
+  ```
+- [ ] **Router:** no port forwarding to the Pi, and UPnP off.
+- [ ] **GitHub (repo admin, issue #83).** Only release tags deploy (`deploy.yml`). Also set:
+  - Settings → Rules: a tag ruleset so only admins can create or move `v*` tags.
+  - Branch protection on `main`: PR plus 1 approving review.
+  - Settings → Environments → `pi`: a required reviewer (the deploy job runs in that environment).
+  - Settings → Actions → General: "Require approval for all outside collaborators".
+- [ ] **Known limitation: Python dependencies aren't hash-pinned.** `setup-venv.sh` installs from PyPI by version range, so a compromised release could reach the Pi on a deploy. Pinning with `pip install --require-hashes` needs a lock file covering the Pi's arm64 wheels (blinka and its dependencies). It is deferred past the M4 soak, not done.
