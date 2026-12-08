@@ -45,6 +45,13 @@ class Advice(TypedDict):
     when the corresponding value/note is actually shown (mirrors how
     rh_value etc. are None rather than a number when the source is not
     trustworthy) -- a value that is not shown has nothing to label.
+
+    dht_state/dht_suspect: rh_verdict/temp_verdict collapse dead, stale and
+    suspect into one "unknown" (none of them give a trustworthy value to
+    compare), but CLAUDE.md requires the dashboard say plainly which one it
+    is rather than leave "unknown" reading as "no data yet". A passthrough
+    of status["sources"]["dht"]'s own state/suspect, so the template can
+    reuse the exact wording it already has for the plain sensor cards.
     """
     available: bool
     reason: str | None
@@ -58,12 +65,15 @@ class Advice(TypedDict):
     temp_fake: bool
     risk_note: str | None
     light_fake: bool
+    dht_state: str | None
+    dht_suspect: bool
 
 
 def _unavailable(reason: str) -> Advice:
     return Advice(available=False, reason=reason, target_rh=None, target_temp=None,
                   rh_value=None, temp_value=None, rh_verdict="unknown", temp_verdict="unknown",
-                  rh_fake=False, temp_fake=False, risk_note=None, light_fake=False)
+                  rh_fake=False, temp_fake=False, risk_note=None, light_fake=False,
+                  dht_state=None, dht_suspect=False)
 
 
 def _finite(x) -> float | None:
@@ -80,12 +90,18 @@ def _finite(x) -> float | None:
     return x if math.isfinite(x) else None
 
 
+def _as_dict(x) -> dict:
+    """x if it is a dict, else {} -- used for every container pulled out of
+    status (sources, a source, its "value"), since any of them could be
+    any JSON type, or missing, if status.json were malformed. A plain
+    `x or {}` only guards None; this also guards a truthy non-dict such as
+    a string or a list, which `.get()` would otherwise raise on."""
+    return x if isinstance(x, dict) else {}
+
+
 def _value_of(source: dict) -> dict:
-    """source["value"] if it is a dict, else {} -- source itself may be {}
-    (a missing/absent source), and even a present source's "value" could be
-    any JSON type if status.json were malformed."""
-    v = source.get("value")
-    return v if isinstance(v, dict) else {}
+    """source["value"] if it is a dict, else {}."""
+    return _as_dict(source.get("value"))
 
 
 def _target_range(fields: dict, min_key: str, max_key: str) -> tuple[float, float] | None:
@@ -155,9 +171,9 @@ def advise(profile_fields: dict | None, status: dict) -> Advice:
     if not status.get("ok"):
         return _unavailable(status.get("reason") or "Live status unavailable.")
 
-    sources = status.get("sources") or {}
-    dht = sources.get("dht") or {}
-    light = sources.get("light") or {}
+    sources = _as_dict(status.get("sources"))
+    dht = _as_dict(sources.get("dht"))
+    light = _as_dict(sources.get("light"))
 
     target_rh = _target_range(profile_fields, "target_rh_min", "target_rh_max")
     target_temp = _target_range(profile_fields, "target_temp_min", "target_temp_max")
@@ -188,4 +204,6 @@ def advise(profile_fields: dict | None, status: dict) -> Advice:
         temp_fake=temp_fake,
         risk_note=risk_note,
         light_fake=light_fake,
+        dht_state=dht.get("state"),
+        dht_suspect=bool(dht.get("suspect")),
     )
