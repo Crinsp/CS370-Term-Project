@@ -8,6 +8,7 @@ from unittest import mock
 from dashboard import auth, server
 from dashboard.auth import ConfigError
 from dashboard.server import create_app
+from tools import profile as pf
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -395,6 +396,65 @@ class ProfileRoutesTests(DashboardCase):
     def test_profile_routes_require_login(self):
         resp = self.client.get("/profiles", follow_redirects=False)
         self.assertEqual(resp.status_code, 302)
+
+
+class TabStripTests(DashboardCase):
+    """Issue #111: every page shows the saved profiles as tabs, not just
+    /profiles, so switching which animal is active doesn't need a trip
+    there first."""
+
+    def setUp(self):
+        super().setUp()
+        self.login()
+        self.client.post("/profiles",
+                          data={"name": "gecko1", "text": MIN_OK, "csrf_token": self.csrf()})
+        other = MIN_OK.replace("name=gecko1", "name=gecko2").replace(
+            "target_rh_min=40", "target_rh_min=50")
+        self.client.post("/profiles",
+                          data={"name": "gecko2", "text": other, "csrf_token": self.csrf()})
+        self.client.post("/profiles/gecko1/activate", data={"csrf_token": self.csrf()})
+
+    def test_tabs_appear_on_the_status_and_history_pages(self):
+        for path in ("/", "/history"):
+            resp = self.client.get(path)
+            self.assertIn(b'class="tab tab-active">gecko1<', resp.data, path)
+            self.assertIn(b'/profiles/gecko2/activate', resp.data, path)
+
+    def test_active_tab_is_not_a_clickable_form(self):
+        resp = self.client.get("/")
+        self.assertNotIn(b'action="/profiles/gecko1/activate"', resp.data)
+
+    def test_clicking_a_tab_from_history_switches_active_and_returns_there(self):
+        resp = self.client.post("/profiles/gecko2/activate",
+                                 data={"csrf_token": self.csrf(), "next": "/history"},
+                                 follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.headers["Location"], "/history")
+        resp = self.client.get("/history")
+        self.assertIn(b'class="tab tab-active">gecko2<', resp.data)
+
+    def test_the_profiles_table_activate_button_still_returns_to_profiles(self):
+        # No "next" field (the /profiles table's own form, unlike a tab) --
+        # must keep the pre-tabs behavior instead of defaulting to /.
+        resp = self.client.post("/profiles/gecko2/activate", data={"csrf_token": self.csrf()},
+                                 follow_redirects=False)
+        self.assertEqual(resp.headers["Location"], "/profiles")
+
+    def test_a_foreign_next_is_ignored_like_logins_next(self):
+        resp = self.client.post("/profiles/gecko2/activate",
+                                 data={"csrf_token": self.csrf(), "next": "https://evil.example/"},
+                                 follow_redirects=False)
+        self.assertEqual(resp.headers["Location"], "/")
+
+    def test_tab_click_without_csrf_is_rejected(self):
+        resp = self.client.post("/profiles/gecko2/activate", data={"next": "/history"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_unreadable_profiles_directory_shows_a_banner_not_a_500(self):
+        with mock.patch("tools.profile.list_profiles", side_effect=pf.ProfileError("boom")):
+            resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"Profiles unavailable", resp.data)
 
 
 class SecurityHeaderTests(DashboardCase):

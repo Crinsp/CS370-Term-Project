@@ -144,6 +144,23 @@ def create_app() -> Flask:
     def profiles_dir() -> str:
         return pf.default_profiles_dir()
 
+    @app.context_processor
+    def inject_tabs():
+        # Issue #111: every page gets the saved profiles as tabs (each one
+        # an animal/tank this dashboard can be configured for), not just
+        # /profiles -- so switching which one is "active" doesn't require
+        # a trip there first. An unreadable profiles directory must not
+        # take the rest of the page down with it (CLAUDE.md: say so
+        # plainly), so the template gets an empty tab list and a flag
+        # instead of this raising past here.
+        try:
+            names = pf.list_profiles(profiles_dir())
+            active = pf.get_active(profiles_dir())
+            unavailable = False
+        except pf.ProfileError:
+            names, active, unavailable = [], None, True
+        return {"tab_profiles": names, "active_profile": active, "profiles_unavailable": unavailable}
+
     hosts = allowed_hosts()
 
     # Registered before require_login so it also covers /login and static.
@@ -337,7 +354,11 @@ def create_app() -> Flask:
         except pf.ProfileError as e:
             return render_template("profiles.html", names=pf.list_profiles(profiles_dir()),
                                     active=pf.get_active(profiles_dir()), error=str(e)), 400
-        return redirect(url_for("profiles_list"))
+        # A tab click (base.html) sends "next" so switching the active
+        # profile from / or /history lands back there, not on /profiles;
+        # the /profiles table's own activate button sends none and keeps
+        # the old behavior. _safe_next still guards it either way.
+        return redirect(_safe_next(request.form.get("next") or url_for("profiles_list")))
 
     @app.route("/profiles/<name>/delete", methods=["POST"])
     def profiles_delete(name):

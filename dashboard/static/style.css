@@ -24,6 +24,46 @@ nav a:hover {
 nav form {
   margin-left: auto;
 }
+nav.tabs {
+  background: #e8e8e8;
+  padding: 0.4rem 1rem;
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.tab-form {
+  margin: 0;
+}
+.tab {
+  display: inline-block;
+  background: #fff;
+  color: #1a1a1a;
+  border: 1px solid #ccc;
+  border-radius: 6px 6px 0 0;
+  padding: 0.3rem 0.8rem;
+  font-weight: 600;
+  font-size: 0.9rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+.tab:hover {
+  background: #f0f0f0;
+}
+.tab-active {
+  background: #1a2b1a;
+  color: #fff;
+  border-color: #1a2b1a;
+  cursor: default;
+}
+.tab-new {
+  color: #1a2b1a;
+  border-style: dashed;
+}
+.tabs-unavailable {
+  color: #6b5300;
+  font-size: 0.9rem;
+}
 main {
   max-width: 900px;
   margin: 1.5rem auto;

@@ -18,6 +18,24 @@
     <button type="submit" class="secondary">Log out</button>
   </form>
 </nav>
+<nav class="tabs">
+  {% if profiles_unavailable %}
+  <span class="tabs-unavailable">Profiles unavailable</span>
+  {% else %}
+    {% for name in tab_profiles %}
+      {% if name == active_profile %}
+      <span class="tab tab-active">{{ name }}</span>
+      {% else %}
+      <form method="post" action="{{ url_for('profiles_activate', name=name) }}" class="tab-form">
+        <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
+        <input type="hidden" name="next" value="{{ request.path }}">
+        <button type="submit" class="tab">{{ name }}</button>
+      </form>
+      {% endif %}
+    {% endfor %}
+    <a class="tab tab-new" href="{{ url_for('profiles_new') }}" title="Track another animal">+</a>
+  {% endif %}
+</nav>
 {% endif %}
 <main>
 {% block content %}{% endblock %}
