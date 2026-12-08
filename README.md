@@ -135,11 +135,26 @@ The new install has new SSH host keys, so on your PC run `ssh-keygen -R piewing`
 
 ## Services
 
-Every published release installs, enables, restarts and health-checks each unit in `systemd/` that has the line `# cs370-deploy: user` (`scripts/install-units.sh`). Today that covers the hub, store, rollup, both sensord units and the dashboard. They are systemd **user** units for `gerritt`, and lingering keeps them running after a reboot with nobody logged in. Check them with `systemctl --user list-units 'cs370*'`. `cs370-durability.service` has no marker and is never deployed, because it force-reboots the Pi.
+Every published release installs, enables, restarts and health-checks each unit in `systemd/` that has the line `# cs370-deploy: user` (`scripts/install-units.sh`). Today that covers the hub, store, rollup, analysis, both sensord units and the dashboard. They are systemd **user** units for `gerritt`, and lingering keeps them running after a reboot with nobody logged in. Check them with `systemctl --user list-units 'cs370*'`. `cs370-durability.service` has no marker and is never deployed, because it force-reboots the Pi.
 
 **Adding a service** (for example the supervisor once it's real): add `systemd/cs370-<name>.service` with the marker line, `@CS370_REPO@` for the release directory and `@CS370_VENV@` for the Python venv, and `Restart=on-failure`. If it's a C program, add it to `BINS` in the Makefile. The next release builds, installs and health-checks it. Removing the file uninstalls the unit on the next release.
 
 **Testing hardware from your own checkout** while the release is running: `systemctl --user stop cs370-sensord-dht` (or whichever unit holds the sensor), test, then `systemctl --user start` it again. Don't install same-named units from your clone, because the next release overwrites them. **A published release restarts every service, including one you stopped**, so check that nobody is about to publish one, or expect the deployed sensord to start reading the sensor again mid-test.
+
+### The 48-hour soak
+
+`scripts/soak.sh` records a soak run on the Pi (spec section 3.4). Run it from the deployed release so nothing in a personal checkout is involved:
+
+```sh
+/srv/cs370/scripts/soak.sh start                       # checks, START marker, live capture
+/srv/cs370/scripts/soak.sh status                      # hours elapsed, latest heartbeat per daemon
+/srv/cs370/scripts/soak.sh fault-kill cs370-sensord-dht  # kill -9, with a FAULT marker
+/srv/cs370/scripts/soak.sh fault-note "unplugged light sensor"   # physical faults: note,
+/srv/cs370/scripts/soak.sh fault-note "replugged light sensor"   # unplug 10 min, note again
+/srv/cs370/scripts/soak.sh stop                        # after 48 h: export, summary, checksums
+```
+
+Everything lands in **`~/cs370-soak/latest/`** on the Pi as plain text: `daemons.log` (every service's lines, live), `kernel.log`, `snapshots.log` (hourly unit states, restart counts and measured VmRSS), `faults.log`, and at stop `journal-full.log` (the whole window re-exported from the persistent journal), `summary.txt` and `SHA256SUMS`. From the Mac, `scripts/soak_fetch.sh` copies the finished run into `docs/evidence/soak-<run>/` and verifies the checksums. **Nobody publishes a release during a soak**: a deploy restarts every service.
 
 ### Dashboard password
 
@@ -156,6 +171,13 @@ Most of this is OS configuration, not repo code, so it isn't applied by a releas
   echo 'PasswordAuthentication no' | sudo tee /etc/ssh/sshd_config.d/10-keys-only.conf
   sudo systemctl reload ssh
   ```
+- [ ] **Persistent logs.** Raspberry Pi OS keeps the journal in RAM only (`/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf`, about 18 MB, gone at reboot). That is why an earlier soak kept nothing. `setup-pi.sh` fixes it; on a Pi set up before that, run:
+  ```sh
+  sudo mkdir -p /etc/systemd/journald.conf.d
+  printf '[Journal]\nStorage=persistent\nSystemMaxUse=1G\n' | sudo tee /etc/systemd/journald.conf.d/50-cs370-persistent.conf
+  sudo systemctl restart systemd-journald && sudo journalctl --flush
+  ```
+  Check: `ls /var/log/journal/*/` lists `system.journal` and `user-1000.journal`. `scripts/soak.sh start` refuses to run until it does.
 - [ ] **sudo asks for a password.** Pi OS gives the first user passwordless sudo. Make sure you know the account's password (`passwd`), then `sudo rm /etc/sudoers.d/010_pi-nopasswd`.
 - [ ] **Firewall.** The dashboard (8080) is reachable from the home LAN and Tailscale only, and SSH (22) from Tailscale only. Replace `192.168.1.0/24` with your LAN subnet (`ip -4 addr show wlan0`). Apply it **from a Tailscale SSH session**, or a LAN session gets cut off.
   ```sh
