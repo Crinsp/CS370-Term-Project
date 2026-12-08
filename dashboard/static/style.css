@@ -1,5 +1,9 @@
 /* Minimal, dependency-free styling -- no CDN fonts/icons/frameworks: the
    dashboard must render fully with the network cable unplugged. */
+:root {
+  --brand-dark: #1a2b1a;
+  --warn-text: #6b5300;
+}
 body {
   font-family: system-ui, sans-serif;
   margin: 0;
@@ -51,17 +55,17 @@ nav.tabs {
   background: #f0f0f0;
 }
 .tab-active {
-  background: #1a2b1a;
+  background: var(--brand-dark);
   color: #fff;
-  border-color: #1a2b1a;
+  border-color: var(--brand-dark);
   cursor: default;
 }
 .tab-new {
-  color: #1a2b1a;
+  color: var(--brand-dark);
   border-style: dashed;
 }
 .tabs-unavailable {
-  color: #6b5300;
+  color: var(--warn-text);
   font-size: 0.9rem;
 }
 main {

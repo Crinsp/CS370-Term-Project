@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -414,6 +415,11 @@ class TabStripTests(DashboardCase):
                           data={"name": "gecko2", "text": other, "csrf_token": self.csrf()})
         self.client.post("/profiles/gecko1/activate", data={"csrf_token": self.csrf()})
 
+    def tabs_html(self, resp) -> bytes:
+        m = re.search(rb'<nav class="tabs">(.*?)</nav>', resp.data, re.S)
+        self.assertIsNotNone(m, "no tabs nav found in the page")
+        return m.group(1)
+
     def test_tabs_appear_on_the_status_and_history_pages(self):
         for path in ("/", "/history"):
             resp = self.client.get(path)
@@ -421,8 +427,21 @@ class TabStripTests(DashboardCase):
             self.assertIn(b'/profiles/gecko2/activate', resp.data, path)
 
     def test_active_tab_is_not_a_clickable_form(self):
-        resp = self.client.get("/")
-        self.assertNotIn(b'action="/profiles/gecko1/activate"', resp.data)
+        # No <form> anywhere in the tab strip targets the active profile's
+        # own activate route -- only the inactive one(s) do.
+        tabs = self.tabs_html(self.client.get("/"))
+        self.assertNotIn(b"/profiles/gecko1/activate", tabs)
+        self.assertIn(b"/profiles/gecko2/activate", tabs)
+
+    def test_no_tab_strip_when_logged_out(self):
+        self.client.post("/logout", data={"csrf_token": self.csrf()})
+        resp = self.client.get("/login")
+        self.assertNotIn(b'class="tabs"', resp.data)
+
+    def test_next_preserves_the_query_string(self):
+        resp = self.client.get("/history?metric=lux")
+        tabs = self.tabs_html(resp)
+        self.assertIn(b'value="/history?metric=lux"', tabs)
 
     def test_clicking_a_tab_from_history_switches_active_and_returns_there(self):
         resp = self.client.post("/profiles/gecko2/activate",
@@ -455,6 +474,39 @@ class TabStripTests(DashboardCase):
             resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn(b"Profiles unavailable", resp.data)
+
+    def test_an_unreadable_active_file_also_shows_a_banner_not_a_500(self):
+        # get_active is a separate raise point from list_profiles.
+        with mock.patch("tools.profile.get_active", side_effect=pf.ProfileError("boom")):
+            resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"Profiles unavailable", resp.data)
+
+    def test_no_active_profile_is_noted_when_nothing_is_activated(self):
+        with mock.patch("tools.profile.get_active", return_value=None):
+            resp = self.client.get("/")
+        self.assertIn(b"No active profile", resp.data)
+
+    def test_activate_error_page_does_not_offer_a_next_back_into_itself(self):
+        # Regression: that page's own request.method is POST, so a tab
+        # clicked from it must not send a "next" pointing at the
+        # POST-only /profiles/<name>/activate it was just rendered from --
+        # the browser would GET that URL next and get a 405.
+        with mock.patch("tools.profile.set_active", side_effect=pf.ProfileError("no such profile")):
+            resp = self.client.post("/profiles/gecko2/activate", data={"csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn(b'name="next" value="/profiles/gecko2/activate"', resp.data)
+
+    def test_activate_failure_page_survives_an_unreadable_directory(self):
+        # Regression: profiles_activate's own 400 branch used to call
+        # list_profiles/get_active again, unguarded -- an unreadable
+        # directory at that moment turned the failure path itself into an
+        # unhandled 500 instead of the 400 this is supposed to be.
+        with mock.patch("tools.profile.set_active", side_effect=pf.ProfileError("no such profile")), \
+                mock.patch("tools.profile.list_profiles", side_effect=pf.ProfileError("boom")):
+            resp = self.client.post("/profiles/gecko2/activate", data={"csrf_token": self.csrf()})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"no such profile", resp.data)
 
 
 class SecurityHeaderTests(DashboardCase):

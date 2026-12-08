@@ -144,22 +144,41 @@ def create_app() -> Flask:
     def profiles_dir() -> str:
         return pf.default_profiles_dir()
 
+    def profiles_snapshot() -> tuple[list[str], str | None, bool]:
+        """(names, active, unavailable), with ProfileError guarded -- the
+        one place every route that re-renders profiles.html (including
+        inject_tabs below) gets this from, so an unreadable directory
+        can't turn a route's own error path into an unhandled 500 from
+        the error page itself."""
+        pdir = profiles_dir()
+        try:
+            return pf.list_profiles(pdir), pf.get_active(pdir), False
+        except pf.ProfileError:
+            return [], None, True
+
     @app.context_processor
     def inject_tabs():
         # Issue #111: every page gets the saved profiles as tabs (each one
         # an animal/tank this dashboard can be configured for), not just
         # /profiles -- so switching which one is "active" doesn't require
-        # a trip there first. An unreadable profiles directory must not
-        # take the rest of the page down with it (CLAUDE.md: say so
-        # plainly), so the template gets an empty tab list and a flag
-        # instead of this raising past here.
-        try:
-            names = pf.list_profiles(profiles_dir())
-            active = pf.get_active(profiles_dir())
-            unavailable = False
-        except pf.ProfileError:
-            names, active, unavailable = [], None, True
-        return {"tab_profiles": names, "active_profile": active, "profiles_unavailable": unavailable}
+        # a trip there first. Skipped while logged out: the strip never
+        # renders there (base.html), and /login would otherwise pay for
+        # this directory listing on every attempt for nothing.
+        if not session.get(auth.SESSION_KEY):
+            return {"tab_profiles": [], "active_profile": None, "profiles_unavailable": False,
+                    "tab_next": None}
+        names, active, unavailable = profiles_snapshot()
+        # The tab form's "next": only on a GET (so a tab clicked from a
+        # POST-only route's own error re-render, e.g. profiles_activate's
+        # 400 page, doesn't send the browser back to a POST-only URL with
+        # a GET -- a 405), and including the query string so a filtered
+        # view (if a page ever grows one) returns to the same filter.
+        tab_next = None
+        if request.method == "GET":
+            qs = request.query_string.decode("utf-8", "replace")
+            tab_next = request.path + (f"?{qs}" if qs else "")
+        return {"tab_profiles": names, "active_profile": active, "profiles_unavailable": unavailable,
+                "tab_next": tab_next}
 
     hosts = allowed_hosts()
 
@@ -303,9 +322,9 @@ def create_app() -> Flask:
 
     @app.route("/profiles")
     def profiles_list():
-        names = pf.list_profiles(profiles_dir())
-        active = pf.get_active(profiles_dir())
-        return render_template("profiles.html", names=names, active=active, error=None)
+        names, active, unavailable = profiles_snapshot()
+        error = "The profiles directory could not be read." if unavailable else None
+        return render_template("profiles.html", names=names, active=active, error=error)
 
     @app.route("/profiles/new")
     def profiles_new():
@@ -317,8 +336,9 @@ def create_app() -> Flask:
         try:
             text = pf.read_text(profiles_dir(), name)
         except pf.ProfileError as e:
-            return render_template("profiles.html", names=pf.list_profiles(profiles_dir()),
-                                    active=pf.get_active(profiles_dir()), error=str(e)), 404
+            names, active, _ = profiles_snapshot()
+            return render_template("profiles.html", names=names, active=active,
+                                    error=str(e)), 404
         return render_template("profile_form.html", name=name, text=text, is_new=False,
                                 error=None)
 
@@ -352,8 +372,9 @@ def create_app() -> Flask:
         try:
             pf.set_active(profiles_dir(), name)
         except pf.ProfileError as e:
-            return render_template("profiles.html", names=pf.list_profiles(profiles_dir()),
-                                    active=pf.get_active(profiles_dir()), error=str(e)), 400
+            names, active, _ = profiles_snapshot()
+            return render_template("profiles.html", names=names, active=active,
+                                    error=str(e)), 400
         # A tab click (base.html) sends "next" so switching the active
         # profile from / or /history lands back there, not on /profiles;
         # the /profiles table's own activate button sends none and keeps
@@ -365,8 +386,9 @@ def create_app() -> Flask:
         try:
             pf.delete(profiles_dir(), name)
         except pf.ProfileError as e:
-            return render_template("profiles.html", names=pf.list_profiles(profiles_dir()),
-                                    active=pf.get_active(profiles_dir()), error=str(e)), 400
+            names, active, _ = profiles_snapshot()
+            return render_template("profiles.html", names=names, active=active,
+                                    error=str(e)), 400
         return redirect(url_for("profiles_list"))
 
     return app
