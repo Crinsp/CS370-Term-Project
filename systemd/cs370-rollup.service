@@ -2,8 +2,8 @@
 # user units already run as the user who owns the --user instance.
 # Deployed by every published release: deploy.sh runs
 # scripts/install-units.sh, which installs each unit carrying the marker
-# line below into ~/.config/systemd/user with @CS370_REPO@ = /srv/cs370
-# and @CS370_VENV@ = the deploy venv, then enables, restarts and
+# line below into ~/.config/systemd/user, with the release directory
+# (/srv/cs370) and the deploy venv filled in, then enables, restarts and
 # health-checks it. Never edit /srv/cs370 or the installed copy.
 # Testing from your own clone on the Pi: stop the deployed unit first
 # (systemctl --user stop cs370-rollup.service) and run the program by hand; a

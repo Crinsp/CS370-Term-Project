@@ -3,6 +3,7 @@ name: Deploy to Pi
 # Only published releases deploy. Merging to main does NOT touch the Pi.
 # To redeploy an older version: Actions -> Deploy to Pi -> Run workflow, and pick
 # its TAG under "Use workflow from" (a branch is skipped, see the job's if:).
+# its tag (v0.1.0 or later: older trees have no build step, see README).
 on:
   release:
     types: [published]
@@ -34,7 +35,9 @@ jobs:
         run: make all
 
       - name: Sync to /srv/cs370
-        run: rsync -a --delete --exclude .git ./ /srv/cs370/
+        # VERSION/VERSION.failed are written by deploy.sh on the Pi (not in git);
+        # excluded so --delete keeps the last good tag across a sync.
+        run: rsync -a --delete --exclude .git --exclude VERSION --exclude VERSION.failed ./ /srv/cs370/
 
       - name: Run deploy script
         run: |

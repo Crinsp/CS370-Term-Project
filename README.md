@@ -63,8 +63,9 @@ code on a branch  ──push──▶ Pull Request
    Or use the GitHub web UI: Releases → Draft a new release → choose a new tag like `v0.1.0`.
    - Pre-releases don't deploy.
    - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older **tag** under "Use workflow from". A branch is skipped: only tags deploy.
+   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older tag. Only roll back to `v0.1.0` or later. Every release from then on builds `build/` in the workflow. An older tree would have its `build/` deleted by the rsync and leave the services pointing at programs that no longer exist.
 
-Deploys run on the Pi's self-hosted runner (`.github/workflows/deploy.yml`). The workflow builds the C core with `make` (a build failure stops the deploy before the Pi is touched), syncs the release into `/srv/cs370`, and runs `deploy.sh`. That script installs, enables, restarts and health-checks every service (see "Services" below), so the device is in use as soon as the run goes green. The deployed version is in `/srv/cs370/VERSION`. Watch it in the **Actions** tab. If a service fails its health check the run goes red and shows that service's log.
+Deploys run on the Pi's self-hosted runner (`.github/workflows/deploy.yml`). The workflow builds the C core with `make` (a build failure stops the deploy before the Pi is touched), syncs the release into `/srv/cs370`, and runs `deploy.sh`. That script installs, enables, restarts and health-checks every service (see "Services" below), so the device is in use as soon as the run goes green. `/srv/cs370/VERSION` names the last release that passed its health check. If `/srv/cs370/VERSION.failed` exists, a newer release is on disk and failed its health check. Watch it in the **Actions** tab. If a service fails its health check the run goes red and shows that service's log.
 
 ## Developing on your PC
 
@@ -139,7 +140,7 @@ Every published release installs, enables, restarts and health-checks each unit 
 
 **Adding a service** (for example the supervisor once it's real): add `systemd/cs370-<name>.service` with the marker line, `@CS370_REPO@` for the release directory and `@CS370_VENV@` for the Python venv, and `Restart=on-failure`. If it's a C program, add it to `BINS` in the Makefile. The next release builds, installs and health-checks it. Removing the file uninstalls the unit on the next release.
 
-**Testing hardware from your own checkout** while the release is running: `systemctl --user stop cs370-sensord-dht` (or whichever unit holds the sensor), test, then `systemctl --user start` it again. Don't install same-named units from your clone, because the next release overwrites them.
+**Testing hardware from your own checkout** while the release is running: `systemctl --user stop cs370-sensord-dht` (or whichever unit holds the sensor), test, then `systemctl --user start` it again. Don't install same-named units from your clone, because the next release overwrites them. **A published release restarts every service, including one you stopped**, so check that nobody is about to publish one, or expect the deployed sensord to start reading the sensor again mid-test.
 
 ### Dashboard password
 
