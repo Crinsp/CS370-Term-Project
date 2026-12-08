@@ -18,3 +18,12 @@
 | any | sensor value implausible | range / rate-of-change check | mark SUSPECT, do not feed model | `dht suspect rh=<v>` |
 
 Rule from CLAUDE.md: stale, dead or implausible data is shown as such, never as the last good value. The log strings are the planned formats; the C daemons are not yet implemented.
+
+**[TEAM] Known limitation (2026-12-08): no hang detection.** `src/supervisor/`
+is still a stub. Every row above that reads "supervisor restarts" actually
+works today via systemd's own `Restart=on-failure` on each daemon's unit
+(triggered by the process exiting), not a real supervisor process. The one
+row genuinely unimplemented by any mechanism is "hang (alive, no output)" --
+nothing currently notices a daemon that stays alive but stops making
+progress. Accepted as a known gap for the 48 h soak; see `docs/DESIGN.md`
+section 3 for the fuller note.

@@ -79,6 +79,20 @@ Not chosen, and why: A (kernel driver) adds no value for a 1 Hz sensor; B and C 
 
 Rule from CLAUDE.md: stale, dead or implausible data is shown as such, never as the last good value.
 
+**[TEAM] Known limitation (2026-12-08): no hang detection.** `src/supervisor/`
+is still a stub (`"supervisor: not implemented yet"`). Every row above that
+reads "supervisor restarts" actually works today -- but via systemd's own
+`Restart=on-failure` on each daemon's unit, triggered by the process
+*exiting*, not by a real supervisor process. The one row that is genuinely
+unimplemented, by any mechanism, is "hang (alive, no output)": nothing in
+this project currently notices a daemon that stays alive but stops making
+progress, so it would neither restart nor log anything. Accepted as a known
+gap going into the 48 h soak (the status/heartbeat work covers liveness
+*reporting*; a real watcher that acts on it is a separate, larger piece -- a
+full new C component with its own test suite, not a quick patch). If the
+soak surfaces an actual hang, that is itself useful evidence for why this is
+worth building next, not a sign the soak failed.
+
 ## 4. Storage and data
 
 - Record: fixed 32 bytes, little-endian, no padding, defined in `src/common/record.h` (the header is the source of truth; `tests/c/test_record.c` checks every offset):
