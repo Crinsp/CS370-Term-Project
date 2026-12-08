@@ -22,25 +22,31 @@ Supervisable like the C daemons (CLAUDE.md: clean exit codes, heartbeat
 within 60s of start): a heartbeat line prints at start, every
 HEARTBEAT_S, and on SIGUSR1 -- same convention as src/hub, src/store,
 src/sensord, src/rollup ("<name> alive ..."). SIGTERM/SIGINT stop the
-server cleanly (werkzeug's shutdown(), not a bare app.run() under
-systemd's default SIGTERM, which died by signal) and exit 0.
+server cleanly (shutdown(), not a bare app.run() under systemd's default
+SIGTERM, which died by signal) and exit 0.
+
+Server: dashboard/httpd.py's BoundedWSGIServer, not Werkzeug's
+development server (issue #94): a fixed number of worker threads, a
+timeout on every connection, and the heartbeat reports how many
+connections were dropped or failed.
 """
 import os
 import signal
 import sys
 import threading
 
-from werkzeug.serving import make_server
-
 from dashboard.auth import ConfigError
+from dashboard.httpd import BoundedWSGIServer
 from dashboard.server import create_app
 
 HEARTBEAT_S = 30.0  # CLAUDE.md: heartbeat within 60s
 SERVE_POLL_S = 0.5  # how often serve_forever() wakes to check for shutdown()
 
 
-def _heartbeat(pid: int, port: int) -> None:
-    print(f"dashboard alive pid={pid} port={port}", flush=True)
+def _heartbeat(pid: int, port: int, server: BoundedWSGIServer) -> None:
+    dropped, errors = server.counters()
+    print(f"dashboard alive pid={pid} port={port} dropped={dropped} conn_errors={errors}",
+          flush=True)
 
 
 def main() -> int:
@@ -64,22 +70,22 @@ def main() -> int:
         # own message -- this is a second net around that, since relying on
         # a dependency's internal behavior to satisfy CLAUDE.md's "every
         # syscall's error path handled and logged" would be fragile.
-        server = make_server(host, port, app, threaded=True)
+        server = BoundedWSGIServer(host, port, app)
     except OSError as e:
         print(f"dashboard: cannot bind {host}:{port}: {e}", file=sys.stderr)
         return 1
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    signal.signal(signal.SIGUSR1, lambda *_: _heartbeat(os.getpid(), port))
+    signal.signal(signal.SIGUSR1, lambda *_: _heartbeat(os.getpid(), port, server))
 
     serving = threading.Thread(target=server.serve_forever,
                                 kwargs={"poll_interval": SERVE_POLL_S}, daemon=True)
     serving.start()
 
-    _heartbeat(os.getpid(), port)
+    _heartbeat(os.getpid(), port, server)
     while not stop.wait(timeout=HEARTBEAT_S):
-        _heartbeat(os.getpid(), port)
+        _heartbeat(os.getpid(), port, server)
 
     server.shutdown()
     server.server_close()

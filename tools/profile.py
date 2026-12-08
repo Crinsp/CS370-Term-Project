@@ -19,6 +19,7 @@ leaves the previous profile exactly as it was.
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -34,6 +35,23 @@ _CHECK_TIMEOUT_S = 5
 
 class ProfileError(Exception):
     """A profile operation failed; str(e) is a message fit to show the user."""
+
+
+def _os_failure(what: str, e: Exception) -> ProfileError:
+    """Issue #98: an OSError's text carries absolute paths, which the web
+    GUI would show to whoever is logged in. The full detail goes to stderr
+    (the dashboard's journal); the returned error says what failed and, for
+    an OSError, only its strerror ("Permission denied"), never a path."""
+    print(f"profile: {what}: {e}", file=sys.stderr, flush=True)
+    if isinstance(e, subprocess.TimeoutExpired):
+        reason = "timed out"
+    elif isinstance(e, OSError) and (e.filename is not None or e.filename2 is not None):
+        reason = e.strerror  # str(e) would append the path(s)
+    elif isinstance(e, OSError):
+        reason = str(e)      # no filename attached, so no path in the text
+    else:
+        reason = None
+    return ProfileError(f"{what}: {reason}" if reason else what)
 
 
 def default_profiles_dir() -> str:
@@ -71,7 +89,7 @@ def validate(text: str, expect_name: str | None = None) -> None:
     try:
         proc = subprocess.run(cmd, input=data, capture_output=True, timeout=_CHECK_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise ProfileError(f"cannot run the profile validator ({cmd[0]}): {e}") from None
+        raise _os_failure("cannot run the profile validator", e) from None
     if proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", "replace").strip()
         # "profilecheck: -: line 7: ..." -> "line 7: ..."
@@ -101,7 +119,7 @@ def _atomic_write(directory: str, final_name: str, data: bytes) -> str:
         tmp = None
         _fsync_dir(directory)
     except OSError as e:
-        raise ProfileError(f"cannot write {final_name}: {e}") from None
+        raise _os_failure(f"cannot write {final_name}", e) from None
     finally:
         if tmp is not None:
             try:
@@ -128,7 +146,7 @@ def list_profiles(profiles_dir: str) -> list[str]:
     except FileNotFoundError:
         return []
     except OSError as e:
-        raise ProfileError(f"cannot read {profiles_dir}: {e}") from None
+        raise _os_failure("cannot read the profiles directory", e) from None
     names = [e[: -len(PROFILE_SUFFIX)] for e in entries if e.endswith(PROFILE_SUFFIX)]
     return sorted(n for n in names if NAME_RE.match(n))
 
@@ -142,7 +160,7 @@ def read_text(profiles_dir: str, name: str) -> str:
     except FileNotFoundError:
         raise ProfileError(f"no such profile: {name}") from None
     except OSError as e:
-        raise ProfileError(f"cannot read {name}: {e}") from None
+        raise _os_failure(f"cannot read {name}", e) from None
     if len(data) > MAX_BYTES:
         raise ProfileError(f"{name} is larger than {MAX_BYTES} bytes")
     try:
@@ -174,7 +192,7 @@ def get_active(profiles_dir: str) -> str | None:
     except FileNotFoundError:
         return None
     except OSError as e:
-        raise ProfileError(f"cannot read the active profile: {e}") from None
+        raise _os_failure("cannot read the active profile", e) from None
     name = raw.decode("utf-8", "replace").split("\n", 1)[0]
     return name if NAME_RE.match(name) else None
 
@@ -196,11 +214,11 @@ def delete(profiles_dir: str, name: str) -> None:
     except FileNotFoundError:
         raise ProfileError(f"no such profile: {name}") from None
     except OSError as e:
-        raise ProfileError(f"cannot delete {name}: {e}") from None
+        raise _os_failure(f"cannot delete {name}", e) from None
     if get_active(profiles_dir) == name:
         try:
             os.unlink(os.path.join(profiles_dir, ACTIVE_FILE))
         except FileNotFoundError:
             pass
         except OSError as e:
-            raise ProfileError(f"deleted {name} but cannot clear the active pointer: {e}") from None
+            raise _os_failure(f"deleted {name} but cannot clear the active pointer", e) from None
