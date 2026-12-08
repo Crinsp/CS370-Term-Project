@@ -16,7 +16,7 @@ flowchart TB
     HUB[hub, E<br/>validate CRC/size/source<br/>LIVE/STALE/DEAD, fuse<br/>1 thread]
     STORE[store, D<br/>append-only 32 B CRC records<br/>fdatasync batching<br/>1 thread]
     LOG[(log segments<br/>SD card, 14-day retention)]
-    AN[analysis<br/>drift model, owner TBD]
+    AN[analysis<br/>drift model, owner TBD<br/>not built -- see note below]
     DASH[dashboard<br/>LAN HTTP, read-only]
   end
   BROWSER[browser on LAN]
@@ -34,6 +34,8 @@ flowchart TB
   AN -- "about 1 Hz, format TBD" --> DASH
   DASH -- "HTTP, per request" --> BROWSER
 ```
+
+AN in the diagram above is still unbuilt and unowned -- do not read it as done. A much smaller piece is done: a simple day-range comparison (profile target vs. live DHT/light reading, no trend/history/prediction) lives inside the dashboard itself (`dashboard/advisory.py`), not as this separate component, and reads status.json the same way DASH does, not over a distinct feed. See `docs/design/09-profiles.md`.
 
 Every process is a separate C binary under `src/`. Threads: each process is a single-threaded event loop and concurrency comes from separate processes **[proposed]**. Kernel components are stock (I2C subsystem, kernel `dht11` IIO driver); our code starts at the sensord boundary. The dashboard also reads history from the log on request. Rates are targets until measured **[Pi: unverified]**; the DHT11 cannot be read faster than about 1 Hz and about 10% of reads fail.
 

@@ -1,6 +1,6 @@
 # 9. Profiles
 
-Status: proposed, added after the M2 snapshot. Owner: Gerritt. Species presets are a later change; the analysis that will consume profiles is not designed yet (it needs a design page and an owner first).
+Status: proposed, added after the M2 snapshot. Owner: Gerritt. Species presets are a later change. A simple day-range comparison (profile target vs. live DHT/light reading, no trend or history) is implemented in the dashboard (`dashboard/advisory.py`) -- not a separate C "analysis" component, no network calls, no prediction. The actual drift-model / trend-prediction analysis this doc originally meant is still not designed and still has no owner; the simple comparison does not resolve that, and nobody should treat the advisory card as "the analysis is done."
 
 ## Why
 
@@ -55,4 +55,4 @@ The form itself is the teammate's to build; the fields above are what it needs, 
 ## Not decided here
 
 - Species presets (a table of care ranges with sources) and how a preset pre-fills a profile: next change, from the source document the team supplies. A preset only fills in numbers; the profile file holds the numbers, so changing a preset later never alters an existing profile.
-- What the analysis does with a profile, and who owns it.
+- What the real drift-model/trend analysis (the separate "AN" component in `docs/design/01-architecture.md`, distinct from `dashboard/advisory.py`'s simple comparison) does with a profile, and who owns it.
