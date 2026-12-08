@@ -380,7 +380,10 @@ static const char *source_name(int source)
 /* Logs a source's LIVE/STALE/DEAD transition when status_tick notices one,
  * so degradation and recovery are an explicit log line, not just inferable
  * from a client socket closing/reopening (logged separately). The first
- * tick after startup only records a baseline; nothing has changed yet. */
+ * tick after startup only records a baseline; nothing has changed yet.
+ * Sampled once per status_tick: a state that both starts and ends between
+ * two ticks is never logged. Acceptable since status_tick runs far more
+ * often than any real transition needs. */
 static void log_state_change(struct hub *h, int source, uint64_t now)
 {
     enum liveness st = source_state_of(h, source, now);

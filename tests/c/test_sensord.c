@@ -274,11 +274,8 @@ static void test_heartbeat_reports_rss(void)
     if (pid > 0) {
         CHECK(sensord_status(pid, &s) == 0);
         CHECK(log_has(" rss_kb="));
-        CHECK(stop_sensord(pid) == 0);
-        pid = -1;
     }
-    if (pid > 0)
-        stop_sensord(pid);
+    CHECK(stop_sensord(pid) == 0);
     finish_run_dir(before);
 }
 

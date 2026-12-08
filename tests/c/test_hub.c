@@ -394,9 +394,6 @@ static int socket_capacity(void)
     return n;
 }
 
-/* Store up from the start: records are forwarded unchanged, invalid ones are
- * rejected without dropping the client, two clients both get through, and
- * SIGTERM exits 0, unlinks hub.sock and closes the store connection. */
 /* The 48-hour soak needs memory in every heartbeat, not just event counts
  * (src/common/rss.h). The existing heartbeat sscanf (below) already stops
  * parsing before this field, so nothing else catches it silently being
@@ -412,14 +409,14 @@ static void test_heartbeat_reports_rss(void)
     if (pid > 0) {
         CHECK(wait_log("hub alive", 2000));
         CHECK(log_has(" rss_kb="));
-        CHECK(stop_hub(pid) == 0);
-        pid = -1;
     }
-    if (pid > 0)
-        stop_hub(pid);
+    CHECK(stop_hub(pid) == 0);
     finish_run_dir(before);
 }
 
+/* Store up from the start: records are forwarded unchanged, invalid ones are
+ * rejected without dropping the client, two clients both get through, and
+ * SIGTERM exits 0, unlinks hub.sock and closes the store connection. */
 static void test_forward(void)
 {
     int before = failures;
@@ -1283,7 +1280,12 @@ static void test_status_transition_log(void)
     use_run_dir("status-translog");
     setenv("CS370_HUB_STATUS_WRITE_NS", "20000000", 1); /* 20 ms */
     setenv("CS370_HUB_DHT_PERIOD_NS", "30000000", 1);   /* 30 ms: LIVE window 90 ms */
-    setenv("CS370_HUB_DEAD_NS", "150000000", 1);         /* 150 ms */
+    /* DEAD_NS wide of the LIVE window on purpose: the STALE period in
+     * between (DEAD_NS - 90 ms) has to survive a delayed status_tick
+     * under load or ASan without the hub skipping straight from live to
+     * dead, which would fail the live->stale check below for a timing
+     * reason that has nothing to do with log_state_change itself. */
+    setenv("CS370_HUB_DEAD_NS", "500000000", 1);         /* 500 ms */
     pid = start_hub();
     CHECK(pid > 0);
     if (pid <= 0)
