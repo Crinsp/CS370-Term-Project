@@ -64,13 +64,13 @@ Not chosen, and why: A (kernel driver) adds no value for a 1 Hz sensor; B and C 
 |---|---|---|---|---|
 | sensord-dht | single read fails (checksum/timeout, ~10%) | read returns error | retry once after 2 s; report miss, no value | `dht miss n=<consecutive>` |
 | sensord-dht | sensor unplugged / dead | N consecutive misses or no sample for 60 s | mark DEAD; dashboard banner; keep other sensor running | `dht DEAD since <ts>` |
-| sensord-light | I2C NACK / bus error | errno from ioctl/read | reinit device; after N failures mark DEAD | `light err errno=<n>` |
+| sensord-light | I2C NACK / bus error, or TSL2591 absent | errno from open/ioctl/read | send MISSING; reinit device, retrying a failed init with backoff (0.5 s up to 8 s); hub marks DEAD after 60 s with no valid sample | `light err errno=<n>` |
 | any sensord | process killed (`kill -9`) | supervisor `waitpid` | restart with backoff, new generation id | `child dht died sig=9 restart=<n>` |
 | any sensord | hang (alive, no output) | no heartbeat/sample within deadline | supervisor SIGKILL then restart | `child dht hung, killed` |
 | hub | exits | supervisor; each sensord gets `EPIPE`/`ECONNREFUSED` | restart; each sensord counts dropped samples and reconnects with backoff (0.5 s up to 8 s) | `hub restart`, `sensord dht hub lost, dropped=<n>` |
 | hub | store down / not yet started | `connect` fails or `EPIPE` on send | hold up to 256 records, reconnect with backoff (reset only after a connection stays up 10 s), drop the oldest on overflow | `hub store lost`, `hub store drop n=<total>` |
 | hub | malformed record from a client | size != 32, CRC mismatch, or unknown source | reject the record, keep the connection; close it after 16 invalid in a row. At most 8 reject lines per 10 s, then a `hub reject suppressed n=<k>` summary | `hub reject fd=<fd> sensor=<dht\|light> reason=crc` (sensor= is from the client's last valid record; omitted if none yet) |
-| sensord | dht11 driver/overlay missing | sysfs path absent at startup | exit 1 (supervisor logs and backs off); dashboard shows DHT DEAD | `sensord dht no iio device` |
+| sensord | dht11 driver/overlay missing | no dht11 device under sysfs | stay up and send MISSING every period; retry the search with backoff (0.5 s up to 8 s); hub marks DHT DEAD after 60 s; a restart is not needed when the device appears | `sensord dht no iio device`, then `sensord dht iio device found <dir>` |
 | store | power cut mid-write | CRC/length check at startup scan | truncate to last good record; continue | `recover truncated <bytes>` |
 | store | disk full | `write` returns ENOSPC | stop appending, dashboard flag, keep sensing | `store ENOSPC` |
 | supervisor | dies | systemd (or runner) restarts it; children detect parent loss and exit | clean restart; orphan fds closed | `supervisor start gen=<n>` |
