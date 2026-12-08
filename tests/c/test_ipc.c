@@ -257,6 +257,26 @@ static void test_connect_and_listen_errors(void)
     unlink(path);
 }
 
+/* Issue #98: SO_PEERCRED check. A socketpair's peer is this process, so
+ * its uid is ours; any other wanted uid must be refused. */
+static void test_peer_check(void)
+{
+    int sv[2];
+
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+    CHECK(cs370_peer_check(sv[0], geteuid()) == 0);
+    CHECK(cs370_peer_check(sv[1], geteuid()) == 0);
+    errno = 0;
+    CHECK(cs370_peer_check(sv[0], geteuid() + 1) == -1);
+    CHECK(errno == EACCES);
+    close(sv[0]);
+    close(sv[1]);
+
+    errno = 0;
+    CHECK(cs370_peer_check(-1, geteuid()) == -1);
+    CHECK(errno == EBADF);
+}
+
 static void test_backoff(void)
 {
     static const uint32_t want[] = {500, 1000, 2000, 4000, 8000, 8000, 8000};
@@ -288,6 +308,7 @@ int main(void)
     test_round_trip();
     test_connect_and_listen_errors();
     test_backoff();
+    test_peer_check();
 
     join(path, sizeof(path), "run");
     rmdir(path);
