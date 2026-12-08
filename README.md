@@ -62,6 +62,7 @@ code on a branch  ──push──▶ Pull Request
    ```
    Or use the GitHub web UI: Releases → Draft a new release → choose a new tag like `v0.1.0`.
    - Pre-releases don't deploy.
+   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older **tag** under "Use workflow from". A branch is skipped: only tags deploy.
    - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older tag. Only roll back to `v0.1.0` or later. Every release from then on builds `build/` in the workflow. An older tree would have its `build/` deleted by the rsync and leave the services pointing at programs that no longer exist.
 
 Deploys run on the Pi's self-hosted runner (`.github/workflows/deploy.yml`). The workflow builds the C core with `make` (a build failure stops the deploy before the Pi is touched), syncs the release into `/srv/cs370`, and runs `deploy.sh`. That script installs, enables, restarts and health-checks every service (see "Services" below), so the device is in use as soon as the run goes green. `/srv/cs370/VERSION` names the last release that passed its health check. If `/srv/cs370/VERSION.failed` exists, a newer release is on disk and failed its health check. Watch it in the **Actions** tab. If a service fails its health check the run goes red and shows that service's log.
@@ -128,7 +129,7 @@ If the SD card dies, nothing on the Pi needs saving except your own `~/.claude/p
    sudo apt-get install -y gh && gh auth login
    gh repo clone Crinsp/CS370-Term-Project && CS370-Term-Project/scripts/setup-pi.sh
    ```
-   `setup-pi.sh` installs the packages, enables I2C, creates `/srv/cs370`, enables lingering, joins Tailscale (it prints a login link), and re-registers the `pi` Actions runner in place of the old one.
+   `setup-pi.sh` installs the packages, enables I2C, creates `/srv/cs370`, enables lingering, joins Tailscale (it prints a login link), and re-registers the `pi` Actions runner in place of the old one. It then logs `gh` out again, because a repo-admin token must not sit on the Pi where the dashboard and daemons can read it (#84). Push and run `gh` from your PC. To push from your `~/dev/<name>` checkout on the Pi, use your own credentials, and remove them when you're done.
 3. Reboot, then redeploy: Actions → **Deploy to Pi** → Run workflow → pick the latest release tag. Or publish a new release.
 
 The new install has new SSH host keys, so on your PC run `ssh-keygen -R piewing` (and the same for its IP) before reconnecting. If Tailscale still has the old machine, the new one joins as `piewing-1`: remove the old one in the Tailscale admin console and rename the new one to `piewing`.
