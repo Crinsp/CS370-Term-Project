@@ -117,10 +117,34 @@ echo "dev-run: run dir is $run_dir (export CS370_RUN_DIR=$run_dir to point a das
 # told which file holds it". A previous run (or a password changed
 # through the page itself) left this file behind -- reuse its password
 # rather than silently going back to whatever is in the environment now.
+#
+# Read as a plain unquoted line, matching exactly how dashboard/auth.py's
+# write_password() writes it (CS370_DASHBOARD_PASSWORD=<new>, no quoting
+# or escaping) and what new_password_problem() already forbids in a
+# changed password (quotes, backslashes, control characters, leading or
+# trailing whitespace) -- so this round-trips correctly for any password
+# that could ever reach the file through the page. The one password that
+# rule never checks is the very first one, written below straight from
+# whatever the caller exported; an unusual choice there (for example
+# containing "#", which a real systemd EnvironmentFile treats as a
+# comment on the Pi, though this script does not use systemd to load it)
+# is on the caller, the same as typing it into the page's own fields.
 dash_env="$run_dir/dashboard.env"
+dash_env_password=""
 if [ -f "$dash_env" ]; then
-    CS370_DASHBOARD_PASSWORD="$(sed -n 's/^CS370_DASHBOARD_PASSWORD=//p' "$dash_env" | tail -1)"
+    dash_env_password="$(sed -n 's/^CS370_DASHBOARD_PASSWORD=//p' "$dash_env" | tail -1)"
+fi
+if [ -n "$dash_env_password" ]; then
+    if [ -n "${CS370_DASHBOARD_PASSWORD:-}" ] && [ "$dash_env_password" != "$CS370_DASHBOARD_PASSWORD" ]; then
+        echo "dev-run: using the password already saved in $dash_env, not the one just exported" \
+             "(change it through /password, or rm $dash_env to start over)."
+    fi
+    CS370_DASHBOARD_PASSWORD="$dash_env_password"
 elif [ -n "${CS370_DASHBOARD_PASSWORD:-}" ]; then
+    if [ -f "$dash_env" ]; then
+        echo "dev-run: $dash_env exists but has no usable CS370_DASHBOARD_PASSWORD= line;" \
+             "rewriting it from the environment." >&2
+    fi
     (umask 077 && printf 'CS370_DASHBOARD_PASSWORD=%s\n' "$CS370_DASHBOARD_PASSWORD" >"$dash_env")
 fi
 export CS370_DASHBOARD_PASSWORD
