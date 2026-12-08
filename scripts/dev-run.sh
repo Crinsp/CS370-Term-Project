@@ -111,10 +111,26 @@ start sensord-light "$repo/build/sensord" light
 echo
 echo "dev-run: run dir is $run_dir (export CS370_RUN_DIR=$run_dir to point a dashboard or another tool at it)"
 
+# A real env file, the same role as the Pi's ~/.config/cs370/dashboard.env
+# (deploy.sh), so the in-app password-change page (issue #96) has
+# something real to rewrite instead of permanently refusing with "wasn't
+# told which file holds it". A previous run (or a password changed
+# through the page itself) left this file behind -- reuse its password
+# rather than silently going back to whatever is in the environment now.
+dash_env="$run_dir/dashboard.env"
+if [ -f "$dash_env" ]; then
+    CS370_DASHBOARD_PASSWORD="$(sed -n 's/^CS370_DASHBOARD_PASSWORD=//p' "$dash_env" | tail -1)"
+elif [ -n "${CS370_DASHBOARD_PASSWORD:-}" ]; then
+    (umask 077 && printf 'CS370_DASHBOARD_PASSWORD=%s\n' "$CS370_DASHBOARD_PASSWORD" >"$dash_env")
+fi
+export CS370_DASHBOARD_PASSWORD
+export CS370_DASHBOARD_ENV_FILE="$dash_env"
+
 if [ -z "${CS370_DASHBOARD_PASSWORD:-}" ]; then
     echo "dev-run: dashboard not started -- CS370_DASHBOARD_PASSWORD is not set."
     echo "dev-run: in another terminal:"
     echo "  export CS370_RUN_DIR=$run_dir"
+    echo "  export CS370_DASHBOARD_ENV_FILE=$dash_env"
     echo "  source $repo/.venv/bin/activate"
     echo "  CS370_DASHBOARD_PASSWORD=yourpassword python -m dashboard"
 elif [ ! -x "$repo/.venv/bin/python" ]; then
@@ -125,6 +141,7 @@ else
     # from any directory. PYTHONPATH, not cd, so the dashboard's own
     # CS370_RUN_DIR/CS370_DATA_DIR (already exported above) are unaffected.
     PYTHONPATH="$repo" start dashboard "$repo/.venv/bin/python" -m dashboard
+    echo "dev-run: password changes made through /password are saved to $dash_env"
 fi
 
 sleep "$STARTUP_STAGGER_S"
