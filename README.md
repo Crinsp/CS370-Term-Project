@@ -62,8 +62,7 @@ code on a branch  ──push──▶ Pull Request
    ```
    Or use the GitHub web UI: Releases → Draft a new release → choose a new tag like `v0.1.0`.
    - Pre-releases don't deploy.
-   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older **tag** under "Use workflow from". A branch is skipped: only tags deploy.
-   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older tag. Only roll back to `v0.1.0` or later. Every release from then on builds `build/` in the workflow. An older tree would have its `build/` deleted by the rsync and leave the services pointing at programs that no longer exist.
+   - To roll back: Actions → **Deploy to Pi** → Run workflow → pick an older **tag** under "Use workflow from". A branch is skipped: only tags deploy. Only roll back to `v0.1.0` or later. Every release from then on builds `build/` in the workflow. An older tree would have its `build/` deleted by the rsync and leave the services pointing at programs that no longer exist.
 
 Deploys run on the Pi's self-hosted runner (`.github/workflows/deploy.yml`). The workflow builds the C core with `make` (a build failure stops the deploy before the Pi is touched), syncs the release into `/srv/cs370`, and runs `deploy.sh`. That script installs, enables, restarts and health-checks every service (see "Services" below), so the device is in use as soon as the run goes green. `/srv/cs370/VERSION` names the last release that passed its health check. If `/srv/cs370/VERSION.failed` exists, a newer release is on disk and failed its health check. Watch it in the **Actions** tab. If a service fails its health check the run goes red and shows that service's log.
 
@@ -144,4 +143,4 @@ Every published release installs, enables, restarts and health-checks each unit 
 
 ### Dashboard password
 
-The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it: edit that file, then `systemctl --user restart cs370-dashboard`. Changing the password logs everyone out, because the session key is derived from it. A login lasts at most 12 hours. The dashboard is at `http://<pi-address>:8080`.
+The first deploy generates a random password in `~/.config/cs370/dashboard.env` on the Pi (mode 0600). It is never printed to the Actions log and never overwritten. To see it: `grep PASSWORD ~/.config/cs370/dashboard.env`. To change it: edit that file, then `systemctl --user restart cs370-dashboard`. The dashboard is at `http://<pi-address>:8080`. It answers to the Pi's IP addresses, its hostname, `<hostname>.local` and its Tailscale `*.ts.net` name. Any other `Host` gets a 400, which blocks DNS rebinding (#93). To reach it under another name, add `CS370_DASHBOARD_HOSTS=name1,name2` to `dashboard.env` and restart the unit.

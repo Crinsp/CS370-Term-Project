@@ -50,6 +50,17 @@ class ReadStatusTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("not found", result["reason"])
 
+    def test_unreadable_file_reason_has_no_path(self):
+        # Issue #98: the reason is shown on the page; the path goes to the log.
+        now = time.time()
+        self.write(good_status(now))
+        err = PermissionError(13, "Permission denied", self.path)
+        with mock.patch("builtins.open", side_effect=err), mock.patch("sys.stderr"):
+            result = st.read_status(path=self.path, now=now)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "cannot read status.json: Permission denied")
+        self.assertNotIn(self._tmp.name, result["reason"])
+
     def test_fresh_well_formed_file_is_ok(self):
         now = time.time()
         self.write(good_status(now))

@@ -563,6 +563,12 @@ static void handle_accept(struct hub *h, uint64_t now)
         fprintf(stderr, "hub accept resumed\n");
         h->accept_paused = 0;
     }
+    /* Issue #98: a client slot only for a process of this user. Logged by
+     * the check. */
+    if (cs370_peer_check(fd, geteuid()) != 0) {
+        close_fd(&fd, "client");
+        return;
+    }
     if (set_nonblock(fd) != 0) {
         close_fd(&fd, "client");
         return;

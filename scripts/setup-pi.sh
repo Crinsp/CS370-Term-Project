@@ -39,8 +39,15 @@ sudo chown "$USER:$USER" /srv/cs370
 sudo loginctl enable-linger "$USER"
 
 echo "== Tailscale"
+# From Tailscale's signed apt repo, not `curl | sh` (issue #98): apt checks
+# every package against the keyring, and upgrades then come with the rest.
 if ! command -v tailscale >/dev/null; then
-    curl -fsSL https://tailscale.com/install.sh | sh
+    . /etc/os-release   # ID=debian (64-bit Pi OS) or raspbian, VERSION_CODENAME=bookworm...
+    ts="https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME"
+    curl -fsSL "$ts.noarmor.gpg" | sudo tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
+    curl -fsSL "$ts.tailscale-keyring.list" | sudo tee /etc/apt/sources.list.d/tailscale.list >/dev/null
+    sudo apt-get update
+    sudo apt-get install -y tailscale
 fi
 sudo tailscale up
 
@@ -52,9 +59,26 @@ if [ ! -f "$RUNNER_DIR/.runner" ]; then
     if [ ! -x "$RUNNER_DIR/config.sh" ]; then
         ver="$(gh api repos/actions/runner/releases/latest --jq .tag_name)"
         ver="${ver#v}"
+        tarball="actions-runner-linux-arm64-$ver.tar.gz"
+        # Checked against the SHA-256 GitHub publishes for the release asset
+        # before anything is unpacked (issue #98).
+        digest="$(gh api repos/actions/runner/releases/latest \
+            --jq ".assets[] | select(.name == \"$tarball\") | .digest")"
+        sha="${digest#sha256:}"
+        if [ "$digest" = "$sha" ] || [ "${#sha}" -ne 64 ]; then
+            echo "setup-pi: no sha256 digest published for $tarball, refusing to install" >&2
+            exit 1
+        fi
+        tmp="$(mktemp -d)"
+        curl -fsSL -o "$tmp/$tarball" "https://github.com/actions/runner/releases/download/v$ver/$tarball"
+        if ! (cd "$tmp" && echo "$sha  $tarball" | sha256sum -c --status); then
+            echo "setup-pi: $tarball does not match its published sha256, refusing to install" >&2
+            rm -rf "$tmp"
+            exit 1
+        fi
         mkdir -p "$RUNNER_DIR"
-        curl -fsSL "https://github.com/actions/runner/releases/download/v$ver/actions-runner-linux-arm64-$ver.tar.gz" \
-            | tar xz -C "$RUNNER_DIR"
+        tar xzf "$tmp/$tarball" -C "$RUNNER_DIR"
+        rm -rf "$tmp"
     fi
     token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)"
     # --replace takes over the old runner's name, so deploy.yml's `runs-on: [self-hosted, pi]` keeps working.

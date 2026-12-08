@@ -16,10 +16,10 @@ Data sources, both already built elsewhere and only read here:
 """
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
-import time
-from datetime import timedelta
+import socket
 
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 
@@ -65,6 +65,47 @@ def _safe_next(dest: str | None) -> str:
     return dest
 
 
+def _strip_port(host: str) -> str:
+    """'name:8080' -> 'name', '[::1]:8080' -> '::1'; a bare IPv6 literal is
+    returned as is."""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end > 0 else host
+    if host.count(":") == 1:
+        return host.split(":", 1)[0]
+    return host
+
+
+def allowed_hosts() -> set[str]:
+    """Names (lowercase) the dashboard answers to besides IP literals and
+    *.ts.net: localhost, this machine's hostname and <hostname>.local, plus
+    any comma-separated names in CS370_DASHBOARD_HOSTS (dashboard.env)."""
+    name = socket.gethostname().lower().rstrip(".")
+    short = name.split(".", 1)[0]
+    names = {"localhost", name, short, f"{short}.local"}
+    extra = os.environ.get("CS370_DASHBOARD_HOSTS", "")
+    names.update(h.strip().lower().rstrip(".") for h in extra.split(",") if h.strip())
+    return names
+
+
+def host_allowed(host: str, names: set[str]) -> bool:
+    """Issue #93 (DNS rebinding): a page on an attacker's domain can point
+    that domain at the Pi's LAN address, and the browser then sends
+    Host: <attacker's domain>. So any IP literal is fine (rebinding always
+    needs a hostname), as is any *.ts.net name (only Tailscale issues those:
+    MagicDNS works without configuration) and the names in `names`.
+    Everything else is refused."""
+    h = _strip_port(host.strip()).lower().rstrip(".")
+    if not h:
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        pass
+    return h in names or h.endswith(".ts.net")
+
+
 def create_app() -> Flask:
     app = Flask(__name__)
     # Raises auth.ConfigError at startup if no password is set -- see
@@ -85,6 +126,15 @@ def create_app() -> Flask:
 
     def profiles_dir() -> str:
         return pf.default_profiles_dir()
+
+    hosts = allowed_hosts()
+
+    # Registered before require_login so it also covers /login and static.
+    @app.before_request
+    def check_host():
+        if not host_allowed(request.host, hosts):
+            abort(400)
+        return None
 
     @app.before_request
     def require_login():
@@ -139,12 +189,11 @@ def create_app() -> Flask:
         # state-changing routes that matter.
         error = None
         if request.method == "POST":
-            wait = auth.locked_out(request.remote_addr or "unknown")
+            ok, wait = auth.try_login(request.remote_addr or "unknown",
+                                      request.form.get("password", ""))
             if wait > 0:
                 error = f"Too many attempts. Try again in {wait:.0f}s."
-            elif auth.check_password(request.remote_addr or "unknown",
-                                      request.form.get("password", "")):
-                session.permanent = True
+            elif ok:
                 session[auth.SESSION_KEY] = True
                 session[LOGIN_AT_KEY] = int(time.time())
                 return redirect(_safe_next(request.args.get("next")))

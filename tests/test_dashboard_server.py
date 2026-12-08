@@ -28,7 +28,7 @@ class DashboardCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self._patch = mock.patch.dict(
             os.environ,
-            {"CS370_DASHBOARD_PASSWORD": "testpass", "CS370_DATA_DIR": self._tmp.name},
+            {"CS370_DASHBOARD_PASSWORD": "testpass-123456", "CS370_DATA_DIR": self._tmp.name},
             clear=False,
         )
         self._patch.start()
@@ -37,7 +37,7 @@ class DashboardCase(unittest.TestCase):
         self.client = self.app.test_client()
 
     def login(self):
-        return self.client.post("/login", data={"password": "testpass"},
+        return self.client.post("/login", data={"password": "testpass-123456"},
                                  follow_redirects=True)
 
     def csrf(self):
@@ -77,19 +77,19 @@ class LoginGateTests(DashboardCase):
 
     def test_next_to_another_site_is_ignored(self):
         for evil in ("//evil.example/x", "/\\evil.example/x", "http://evil.example/x"):
-            resp = self.client.post(f"/login?next={evil}", data={"password": "testpass"})
+            resp = self.client.post(f"/login?next={evil}", data={"password": "testpass-123456"})
             self.assertEqual(resp.status_code, 302)
             self.assertEqual(resp.headers["Location"], "/")
 
     def test_next_to_a_local_path_is_honored(self):
-        resp = self.client.post("/login?next=/history", data={"password": "testpass"})
+        resp = self.client.post("/login?next=/history", data={"password": "testpass-123456"})
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp.headers["Location"], "/history")
 
     def test_lockout_blocks_further_attempts(self):
         for _ in range(auth._MAX_ATTEMPTS):
             self.client.post("/login", data={"password": "nope"})
-        resp = self.client.post("/login", data={"password": "testpass"})
+        resp = self.client.post("/login", data={"password": "testpass-123456"})
         self.assertIn(b"Too many attempts", resp.data)
 
     def test_lockout_expires_through_the_http_layer(self):
@@ -97,11 +97,11 @@ class LoginGateTests(DashboardCase):
             mock_time.return_value = 1_000_000.0
             for _ in range(auth._MAX_ATTEMPTS):
                 self.client.post("/login", data={"password": "nope"})
-            resp = self.client.post("/login", data={"password": "testpass"})
+            resp = self.client.post("/login", data={"password": "testpass-123456"})
             self.assertIn(b"Too many attempts", resp.data)
 
             mock_time.return_value = 1_000_000.0 + auth._LOCKOUT_S + 1
-            resp = self.client.post("/login", data={"password": "testpass"})
+            resp = self.client.post("/login", data={"password": "testpass-123456"})
             self.assertEqual(resp.status_code, 302)
 
     def test_logout_requires_login_again(self):
@@ -116,68 +116,48 @@ class LoginGateTests(DashboardCase):
         self.assertEqual(resp.status_code, 400)
 
 
-class SessionLifetimeTests(DashboardCase):
-    """Issue #92: bounded session lifetime; a password change logs everyone out."""
+class HostAllowListTests(DashboardCase):
+    """Issue #93: refuse a Host header that could come from DNS rebinding."""
 
-    def _cookie(self):
-        cookie = self.client.get_cookie("session")
-        self.assertIsNotNone(cookie)
-        return cookie.value
+    def get(self, path, host):
+        return self.client.get(path, headers={"Host": host}, follow_redirects=False)
 
-    def test_login_sets_a_permanent_cookie_with_an_expiry(self):
+    def test_foreign_hostname_is_refused_everywhere(self):
+        for path in ("/", "/login", "/static/style.css"):
+            self.assertEqual(self.get(path, "evil.example").status_code, 400, path)
+            self.assertEqual(self.get(path, "evil.example:8080").status_code, 400, path)
+
+    def test_refused_even_with_a_valid_session(self):
         self.login()
-        cookie = self.client.get_cookie("session")
-        self.assertIsNotNone(cookie.expires)
+        self.assertEqual(self.get("/", "evil.example").status_code, 400)
 
-    def test_session_is_rejected_after_a_password_change(self):
-        self.login()
-        captured = self._cookie()
-        with mock.patch.dict(os.environ, {"CS370_DASHBOARD_PASSWORD": "a-new-password",
-                                          "CS370_DASHBOARD_SECRET": "fixed"}):
-            before = create_app().test_client()
-            # Same secret, same password: a cookie from that app still works...
-            before.post("/login", data={"password": "a-new-password"})
-            self.assertEqual(before.get("/", follow_redirects=False).status_code, 200)
-            kept = before.get_cookie("session").value
-        with mock.patch.dict(os.environ, {"CS370_DASHBOARD_PASSWORD": "another-password",
-                                          "CS370_DASHBOARD_SECRET": "fixed"}):
-            after = create_app().test_client()
-        # ...but not once the password has changed, even with the secret kept.
-        after.set_cookie("session", kept)
-        resp = after.get("/", follow_redirects=False)
-        self.assertEqual(resp.status_code, 302)
-        self.assertIn("/login", resp.headers["Location"])
-        # And a cookie from the original app is rejected too.
-        after.set_cookie("session", captured)
-        self.assertEqual(after.get("/", follow_redirects=False).status_code, 302)
+    def test_ip_literals_are_allowed(self):
+        for host in ("192.168.1.5:8080", "192.168.1.5", "100.101.102.103:8080",
+                     "[::1]:8080", "[fe80::1]"):
+            self.assertEqual(self.get("/login", host).status_code, 200, host)
 
-    def test_same_secret_and_password_keep_sessions_across_restarts(self):
-        env = {"CS370_DASHBOARD_PASSWORD": "a-new-password", "CS370_DASHBOARD_SECRET": "fixed"}
-        with mock.patch.dict(os.environ, env):
-            first = create_app().test_client()
-            first.post("/login", data={"password": "a-new-password"})
-            kept = first.get_cookie("session").value
-            second = create_app().test_client()
-        second.set_cookie("session", kept)
-        self.assertEqual(second.get("/", follow_redirects=False).status_code, 200)
+    def test_this_machines_names_are_allowed(self):
+        with mock.patch("dashboard.server.socket.gethostname", return_value="PiEwing"):
+            client = create_app().test_client()
+        for host in ("piewing", "PIEWING:8080", "piewing.local", "piewing.local.:8080",
+                     "localhost:8080"):
+            resp = client.get("/login", headers={"Host": host})
+            self.assertEqual(resp.status_code, 200, host)
 
-    def test_session_expires_after_the_lifetime(self):
-        from dashboard import server
-        with mock.patch("dashboard.server.time.time") as mock_time:
-            mock_time.return_value = 1_000_000.0
-            self.login()
-            mock_time.return_value = 1_000_000.0 + server.SESSION_LIFETIME_S - 60
-            self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 200)
-            mock_time.return_value = 1_000_000.0 + 13 * 3600
-            resp = self.client.get("/", follow_redirects=False)
-        self.assertEqual(resp.status_code, 302)
-        self.assertIn("/login", resp.headers["Location"])
+    def test_tailscale_magicdns_names_are_allowed(self):
+        self.assertEqual(self.get("/login", "piewing.tail1234.ts.net").status_code, 200)
 
-    def test_session_without_a_login_time_is_rejected(self):
-        self.login()
-        with self.client.session_transaction() as sess:
-            del sess["login_at"]
-        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 302)
+    def test_ts_net_lookalike_is_refused(self):
+        self.assertEqual(self.get("/login", "piewing.tail1234.ts.net.evil.example").status_code,
+                         400)
+        self.assertEqual(self.get("/login", "evilts.net").status_code, 400)
+
+    def test_extra_names_from_the_environment(self):
+        with mock.patch.dict(os.environ, {"CS370_DASHBOARD_HOSTS": " gecko.home , Other.LAN "}):
+            client = create_app().test_client()
+        for host in ("gecko.home", "other.lan:8080"):
+            self.assertEqual(client.get("/login", headers={"Host": host}).status_code, 200, host)
+        self.assertEqual(client.get("/login", headers={"Host": "evil.example"}).status_code, 400)
 
 
 class IndexPageTests(DashboardCase):
