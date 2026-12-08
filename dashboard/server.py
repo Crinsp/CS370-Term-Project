@@ -21,6 +21,7 @@ import os
 import secrets
 import socket
 import sys
+import threading
 import time
 from datetime import timedelta
 
@@ -50,6 +51,15 @@ UNKNOWN_ADDR = "unknown"
 # on every request, so require_login also enforces an absolute cap from
 # the moment of login.
 SESSION_LIFETIME_S = 12 * 3600
+
+# Serializes /password's check-write-swap so two concurrent changes can't
+# interleave (one's write_password landing on disk after the other's, while
+# the in-memory os.environ/secret_key end up in the other order) and leave
+# the file and the running server disagreeing about the password until a
+# restart. The second request to acquire it is validating against whatever
+# the first one just wrote, so it naturally sees a correct-current-password
+# check fail if it was racing on the old one.
+_password_lock = threading.Lock()
 
 
 def _derive_key(secret: str | bytes, password: str) -> bytes:
@@ -228,31 +238,36 @@ def create_app() -> Flask:
             return render_template("password.html", available=True, error=None)
         current = request.form.get("current", "")
         new = request.form.get("new", "")
-        # The current password goes through the same lockout as /login, so
-        # this form is no faster a way to guess it.
-        ok, wait = auth.try_login(request.remote_addr or UNKNOWN_ADDR, current)
-        if wait > 0:
-            error = f"Too many attempts. Try again in {wait:.0f}s."
-        elif not ok:
-            error = "The current password is wrong."
-        elif new != request.form.get("confirm", ""):
-            error = "The new passwords don't match."
-        else:
-            error = auth.new_password_problem(new)
-        if error is None:
-            try:
-                auth.write_password(env_file, new)
-            except OSError as e:
-                # The detail (with paths) goes to the journal only (#98).
-                print(f"dashboard: cannot save the new password: {e}", file=sys.stderr,
-                      flush=True)
-                error = "Could not save the new password (see the dashboard log)."
+        with _password_lock:
+            # The current password goes through the same lockout as
+            # /login, so this form is no faster a way to guess it.
+            ok, wait = auth.try_login(request.remote_addr or UNKNOWN_ADDR, current)
+            if wait > 0:
+                error = f"Too many attempts. Try again in {wait:.0f}s."
+            elif not ok:
+                error = "The current password is wrong."
+            elif new != request.form.get("confirm", ""):
+                error = "The new passwords don't match."
+            elif new == current:
+                error = "The new password must be different from the current password."
+            else:
+                error = auth.new_password_problem(new)
+            if error is None:
+                try:
+                    auth.write_password(env_file, new)
+                except OSError as e:
+                    # The detail (with paths) goes to the journal only (#98).
+                    print(f"dashboard: cannot save the new password: {e}", file=sys.stderr,
+                          flush=True)
+                    error = "Could not save the new password (see the dashboard log)."
+            if error is None:
+                os.environ[auth.PASSWORD_VAR] = new
+                # A new key: every session, this one included, is now
+                # invalid (issue #92), so a captured cookie dies with the
+                # old password.
+                app.secret_key = _derive_key(secret, new)
         if error is not None:
             return render_template("password.html", available=True, error=error), 400
-        os.environ[auth.PASSWORD_VAR] = new
-        # A new key: every session, this one included, is now invalid
-        # (issue #92), so a captured cookie dies with the old password.
-        app.secret_key = _derive_key(secret, new)
         session.clear()
         return redirect(url_for("login"))
 

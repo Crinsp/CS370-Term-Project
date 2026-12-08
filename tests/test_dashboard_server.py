@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dashboard import auth
+from dashboard import auth, server
 from dashboard.auth import ConfigError
 from dashboard.server import create_app
 
@@ -251,6 +251,37 @@ class PasswordChangeTests(DashboardCase):
         self.assertNotIn(self._tmp.name.encode(), resp.data)
         # Nothing changed: the old password still logs in.
         self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 200)
+
+    def test_new_password_equal_to_the_current_one_is_refused(self):
+        before = self.env_text()
+        resp = self.change(new="testpass-123456", confirm="testpass-123456")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(b"must be different", resp.data)
+        self.assertEqual(self.env_text(), before)
+
+    def test_change_holds_a_lock_across_the_check_write_and_swap(self):
+        # Regression: write_password landing on disk and the in-memory
+        # os.environ/secret_key swap used to be two separate, unlocked
+        # steps, so two concurrent changes could interleave and leave the
+        # file and the running server disagreeing about the password
+        # until a restart. write_password runs inside _password_lock, so
+        # a reentrant, non-blocking acquire from here must fail.
+        observed = {}
+        real_write = auth.write_password
+
+        def spy(*a, **kw):
+            # If the lock were NOT already held, this acquires it -- release
+            # again right away so a buggy run doesn't leave it locked for
+            # every later test that shares this module-level lock.
+            got = server._password_lock.acquire(blocking=False)
+            if got:
+                server._password_lock.release()
+            observed["locked"] = not got
+            return real_write(*a, **kw)
+
+        with mock.patch("dashboard.auth.write_password", side_effect=spy):
+            self.change()
+        self.assertTrue(observed.get("locked"))
 
     def test_not_available_without_an_env_file(self):
         with mock.patch.dict(os.environ, {}):
