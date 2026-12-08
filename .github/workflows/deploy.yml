@@ -3,7 +3,7 @@ name: Deploy to Pi
 # Only published releases deploy. Merging to main does NOT touch the Pi.
 # To redeploy an older version: Actions -> Deploy to Pi -> Run workflow, and pick
 # its TAG under "Use workflow from" (a branch is skipped, see the job's if:).
-# its tag (v0.1.0 or later: older trees have no build step, see README).
+# Only v0.1.0 or later: older trees have no build step, see README.
 on:
   release:
     types: [published]
