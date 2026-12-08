@@ -160,6 +160,70 @@ class HostAllowListTests(DashboardCase):
         self.assertEqual(client.get("/login", headers={"Host": "evil.example"}).status_code, 400)
 
 
+class SessionLifetimeTests(DashboardCase):
+    """Issue #92: bounded session lifetime; a password change logs everyone out."""
+
+    def _cookie(self):
+        cookie = self.client.get_cookie("session")
+        self.assertIsNotNone(cookie)
+        return cookie.value
+
+    def test_login_sets_a_permanent_cookie_with_an_expiry(self):
+        self.login()
+        cookie = self.client.get_cookie("session")
+        self.assertIsNotNone(cookie.expires)
+
+    def test_session_is_rejected_after_a_password_change(self):
+        self.login()
+        captured = self._cookie()
+        with mock.patch.dict(os.environ, {"CS370_DASHBOARD_PASSWORD": "a-new-password",
+                                          "CS370_DASHBOARD_SECRET": "fixed"}):
+            before = create_app().test_client()
+            # Same secret, same password: a cookie from that app still works...
+            before.post("/login", data={"password": "a-new-password"})
+            self.assertEqual(before.get("/", follow_redirects=False).status_code, 200)
+            kept = before.get_cookie("session").value
+        with mock.patch.dict(os.environ, {"CS370_DASHBOARD_PASSWORD": "another-password",
+                                          "CS370_DASHBOARD_SECRET": "fixed"}):
+            after = create_app().test_client()
+        # ...but not once the password has changed, even with the secret kept.
+        after.set_cookie("session", kept)
+        resp = after.get("/", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("/login", resp.headers["Location"])
+        # And a cookie from the original app is rejected too.
+        after.set_cookie("session", captured)
+        self.assertEqual(after.get("/", follow_redirects=False).status_code, 302)
+
+    def test_same_secret_and_password_keep_sessions_across_restarts(self):
+        env = {"CS370_DASHBOARD_PASSWORD": "a-new-password", "CS370_DASHBOARD_SECRET": "fixed"}
+        with mock.patch.dict(os.environ, env):
+            first = create_app().test_client()
+            first.post("/login", data={"password": "a-new-password"})
+            kept = first.get_cookie("session").value
+            second = create_app().test_client()
+        second.set_cookie("session", kept)
+        self.assertEqual(second.get("/", follow_redirects=False).status_code, 200)
+
+    def test_session_expires_after_the_lifetime(self):
+        from dashboard import server
+        with mock.patch("dashboard.server.time.time") as mock_time:
+            mock_time.return_value = 1_000_000.0
+            self.login()
+            mock_time.return_value = 1_000_000.0 + server.SESSION_LIFETIME_S - 60
+            self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 200)
+            mock_time.return_value = 1_000_000.0 + 13 * 3600
+            resp = self.client.get("/", follow_redirects=False)
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("/login", resp.headers["Location"])
+
+    def test_session_without_a_login_time_is_rejected(self):
+        self.login()
+        with self.client.session_transaction() as sess:
+            del sess["login_at"]
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 302)
+
+
 class IndexPageTests(DashboardCase):
     def test_shows_unavailable_banner_with_no_status_json(self):
         self.login()
