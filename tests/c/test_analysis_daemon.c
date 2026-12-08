@@ -242,7 +242,9 @@ static void case_live_result(void)
     CHECK(hours == 24);
     CHECK(count_in(log_path, "analysis available profile=tank") == 1);
     CHECK(count_in(log_path, "analysis hourly ") >= 1);
-    CHECK(count_in(log_path, "analysis mist detected at=") >= 1);
+    /* The mists in the data were there before the daemon started: the first
+     * run notes them without logging, so a restart can't re-count them. */
+    CHECK(count_in(log_path, "analysis mist detected at=") == 0);
     CHECK(stop(pid) == 0);
     finish_case(before);
 }

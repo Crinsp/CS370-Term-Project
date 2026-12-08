@@ -49,9 +49,12 @@ def _fmt(v: float) -> str:
     return f"{v:.0f}" if abs(v) >= 100 else f"{v:.1f}"
 
 
-def chart(hours: list[dict], metric: str, current: float | None, unit: str) -> Markup:
+def chart(hours: list[dict], metric: str, current: float | None, unit: str,
+          lamp_schedule: bool = True) -> Markup:
     """hours: analysis.json's "hours" (24 entries). metric: "rh", "temp" or
-    "lux". current: the live value to mark, or None. Returns SVG markup."""
+    "lux". current: the live value to mark, or None (0 is a value).
+    lamp_schedule: the profile has lamp hours; without them every hour is
+    "day" in the data and nothing is shaded. Returns SVG markup."""
     actual = [h.get(metric) for h in hours]
     rec_lines: list[float | None] = []
     bands: list[tuple[float, float] | None] = []
@@ -83,7 +86,7 @@ def chart(hours: list[dict], metric: str, current: float | None, unit: str) -> M
 
     # Lamp-scheduled hours (light only) and the recommended temperature band.
     for i, h in enumerate(hours):
-        if metric == "lux" and h.get("day"):
+        if metric == "lux" and lamp_schedule and h.get("day"):
             parts.append(f'<rect x="{_x(i):.1f}" y="{PAD_T}" width="{PLOT_W / SLOTS:.1f}" '
                          f'height="{PLOT_H}" fill="{COLOR_LAMP}"/>')
         if bands and bands[i]:

@@ -23,10 +23,10 @@ ANALYSIS_JSON_MAX_BYTES = 64 * 1024
 # not running (or is stuck), and the page must say so.
 MAX_FILE_AGE_S = 180.0
 
-ADVICE = ("ok", "raise_peak", "mist_more_often", "not_drying", "insufficient_data")
+ADVICE = ("ok", "raise_peak", "mist_more_often", "not_drying", "aim", "insufficient_data")
 
 NUM_FIELDS = (
-    "rh_min", "rh_max", "recommended_rh_after_mist", "recommended_rh_avg",
+    "rh_min", "rh_max", "night_rh_min", "rh_min_now", "recommended_rh_after_mist", "recommended_rh_avg",
     "suggested_interval_min", "interval_min", "threshold_trigger_every_min", "rh_now",
     "predicted_low_rh", "drying_rate_day_per_h", "drying_rate_night_per_h",
     "median_mist_rise", "median_mist_peak",

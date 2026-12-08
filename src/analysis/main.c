@@ -67,6 +67,7 @@ struct analysis {
     int last_available;
     enum an_advice last_advice;
     uint32_t last_mist_logged;
+    int mist_seeded;
     int64_t last_hour_logged;
 
     uint64_t runs, rows_read, rejected, write_failures;
@@ -335,6 +336,7 @@ static size_t append_result(char *buf, size_t cap, size_t off, const struct anal
                      p->name, r->fake ? "true" : "false", an_advice_name(r->advice));
     off = append_num(buf, cap, off, "rh_min", a->in.rh_min);
     off = append_num(buf, cap, off, "rh_max", a->in.rh_max);
+    off = append_num(buf, cap, off, "night_rh_min", a->in.night_rh_min);
     off = append_num(buf, cap, off, "recommended_rh_after_mist", r->rec_peak);
     off = append_num(buf, cap, off, "recommended_rh_avg", r->rec_avg);
     off = append_num(buf, cap, off, "suggested_interval_min", r->suggested_interval_min);
@@ -344,6 +346,7 @@ static size_t append_result(char *buf, size_t cap, size_t off, const struct anal
                      : isnan(r->interval_min) ? "unknown" : "detected");
     off = append_num(buf, cap, off, "threshold_trigger_every_min", r->threshold_every_min);
     off = append_num(buf, cap, off, "rh_now", r->rh_now);
+    off = append_num(buf, cap, off, "rh_min_now", r->rh_min_now);
     off = append_num(buf, cap, off, "predicted_low_rh", r->predicted_low);
     off = append_fmt(buf, cap, off, "\"horizon_min\":%" PRId32 ",\"next_mist_known\":%s,",
                      r->horizon_min, r->next_mist_known ? "true" : "false");
@@ -455,9 +458,16 @@ static void log_changes(struct analysis *a, uint32_t wall, const char *reason)
         fprintf(stderr, "analysis advice %s -> %s\n", an_advice_name(a->last_advice),
                 an_advice_name(r->advice));
     a->last_advice = r->advice;
-    if (r->last_mist_s && r->last_mist_s != a->last_mist_logged) {
+    /* One line per newly detected mist, with that mist's own rise and peak.
+     * The first available run only notes the latest mist: after a restart it
+     * was already logged, and counting it again would inflate the soak's
+     * detection count. */
+    if (!a->mist_seeded) {
+        a->last_mist_logged = r->last_mist_s;
+        a->mist_seeded = 1;
+    } else if (r->last_mist_s && r->last_mist_s != a->last_mist_logged) {
         fprintf(stderr, "analysis mist detected at=%" PRIu32 " rise=%.1f peak=%.1f fake=%d\n",
-                r->last_mist_s, r->median_rise, r->median_peak, r->fake);
+                r->last_mist_s, r->last_rise, r->last_peak, r->fake);
         a->last_mist_logged = r->last_mist_s;
     }
     if ((int64_t)(wall / 3600) != a->last_hour_logged) {
@@ -492,6 +502,8 @@ static void run_once(struct analysis *a)
         in->start_s = (wall / 3600) * 3600 - (AN_HOURS - 1) * 3600;
         in->rh_min = a->prof.rh_min / 10.0;
         in->rh_max = a->prof.rh_max / 10.0;
+        in->night_rh_min = a->prof.has_night ? a->prof.night_rh_min / 10.0 : in->rh_min;
+        in->night_rh_max = a->prof.has_night ? a->prof.night_rh_max / 10.0 : in->rh_max;
         in->has_mist = a->prof.has_mist;
         in->mist_every_min = a->prof.mist_every_min;
         tzset();
@@ -564,8 +576,9 @@ static int init(struct analysis *a)
         unsigned long long v;
         errno = 0;
         v = strtoull(env, &end, 10);
-        if (errno || *end || env[0] == '-' || v < 1 || v > 3600)
-            fprintf(stderr, "analysis: CS370_ANALYSIS_PERIOD_S=%s is not 1 to 3600, using %d\n",
+        /* At most 120 s: the dashboard calls analysis.json stale after 180 s. */
+        if (errno || *end || env[0] == '-' || v < 1 || v > 120)
+            fprintf(stderr, "analysis: CS370_ANALYSIS_PERIOD_S=%s is not 1 to 120, using %d\n",
                     env, PERIOD_S_DEFAULT);
         else
             period = v;

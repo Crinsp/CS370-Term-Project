@@ -25,11 +25,16 @@ fi
 
 dest="$REPO/docs/evidence/soak-$run"
 [ ! -e "$dest" ] || { echo "soak_fetch: $dest already exists; not overwriting evidence" >&2; exit 1; }
-mkdir -p "$dest"
-scp -q "$PI:cs370-soak/$run.tar.gz" "$dest.tar.gz.part"
-tar -C "$dest" --strip-components=1 -xzf "$dest.tar.gz.part"
-rm "$dest.tar.gz.part"
 
-(cd "$dest" && shasum -a 256 -c SHA256SUMS)
+# Fetch and verify in a temporary directory; only a verified copy is moved
+# into docs/evidence, so a failed or interrupted fetch leaves nothing behind
+# to block a retry, and nothing unverified ever lands in the evidence.
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/soak_fetch.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+scp -q "$PI:cs370-soak/$run.tar.gz" "$tmp/run.tar.gz"
+mkdir "$tmp/run"
+tar -C "$tmp/run" --strip-components=1 -xzf "$tmp/run.tar.gz"
+(cd "$tmp/run" && shasum -a 256 -c SHA256SUMS)
+mv "$tmp/run" "$dest"
 echo "fetched and verified: $dest"
 echo "summary: $dest/summary.txt"

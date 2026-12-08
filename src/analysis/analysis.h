@@ -42,7 +42,10 @@
 #define AN_MARGIN_RH      2.0  /* %RH kept above the profile minimum */
 #define AN_FLAT_PER_MIN   (0.05 / 60.0) /* falling slower than 0.05 %RH/h is "not drying" */
 #define AN_STALE_MIN      10   /* the latest RH minute must be this recent to predict from */
-#define AN_MIN_INTERVAL   10.0 /* minutes; never suggest misting more often than this */
+/* Minutes; never suggest misting more often than this. A dry-down can only be
+ * fitted if it spans peak window + settle + AN_SEG_MIN_SPAN after a mist, so a
+ * shorter interval could never be analysed (profile.c's MIST_EVERY_MIN matches). */
+#define AN_MIN_INTERVAL 60.0
 
 /* One metric over the window, one entry per minute, oldest first.
  * v[i] is NAN when the minute had no good sample. */
@@ -56,7 +59,8 @@ struct an_input {
     uint32_t now_s;              /* now; minutes at or after it are ignored */
     struct an_series rh, temp, lux;
     uint8_t day[AN_WINDOW_MIN];  /* 1 if the lamp is scheduled on (all 1 without a lamp schedule) */
-    double rh_min, rh_max;       /* the profile's target, %RH (day band) */
+    double rh_min, rh_max;       /* the profile's day target, %RH */
+    double night_rh_min, night_rh_max; /* lamp-off target (= day if the profile has none) */
     int has_mist;                /* the profile gives the keeper's schedule */
     double mist_every_min;
 };
@@ -67,6 +71,7 @@ enum an_advice {
     AN_RAISE_PEAK,       /* mist longer/harder: peaks fall short of the recommendation */
     AN_MIST_MORE_OFTEN,  /* no peak within the band lasts a whole interval */
     AN_NOT_DRYING,       /* RH is not falling between mists */
+    AN_AIM,              /* a recommendation, but no mists seen to compare it with */
 };
 
 const char *an_advice_name(enum an_advice a);
@@ -84,6 +89,7 @@ struct an_result {
 
     size_t n_mists;
     uint32_t last_mist_s;        /* 0 if none detected */
+    double last_rise, last_peak; /* that mist's own rise and peak, NAN if none */
     double median_rise, median_peak; /* NAN if no mists */
 
     size_t n_seg_day, n_seg_night;
@@ -93,6 +99,7 @@ struct an_result {
     int interval_from_profile;
 
     double rh_now;               /* latest good RH, NAN if none within AN_STALE_MIN */
+    double rh_min_now;           /* the band minimum for now (night band when the lamp is off) */
     uint32_t rh_now_s;
 
     enum an_advice advice;

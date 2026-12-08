@@ -14,7 +14,7 @@
 #define AC_SET_MIN_X10 100
 #define AC_SET_MAX_X10 350
 #define AC_RANGE_MAX_X10 100
-#define MIST_EVERY_MIN 10
+#define MIST_EVERY_MIN 60 /* src/analysis/analysis.h AN_MIN_INTERVAL */
 #define MIST_EVERY_MAX 1440
 #define MIST_RUN_MAX 3600
 
