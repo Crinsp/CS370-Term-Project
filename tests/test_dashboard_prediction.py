@@ -129,6 +129,16 @@ class ChartTests(unittest.TestCase):
         hours[5]["rh"] = None  # a FAKE flag on an hour with no value is not shown
         self.assertFalse(charts.any_fake(hours, "rh"))
 
+    def test_no_lamp_schedule_means_no_shading(self):
+        # Without lamp hours the C side marks every hour "day"; that must
+        # not be drawn as 24 hours of "lamp scheduled on".
+        svg = str(charts.chart(sample()["hours"], "lux", None, " lx", lamp_schedule=False))
+        self.assertNotIn(charts.COLOR_LAMP, svg)
+
+    def test_zero_is_a_reading(self):
+        svg = str(charts.chart(sample()["hours"], "lux", 0.0, " lx"))
+        self.assertIn(charts.COLOR_NOW, svg)
+
     def test_unit_is_escaped(self):
         svg = str(charts.chart(sample()["hours"], "rh", 57.0, "<b>"))
         self.assertIn("&lt;b&gt;", svg)
@@ -186,6 +196,38 @@ class IndexWidgetTests(DashboardCase):
         self.assertIn("every\n      180 minutes", self.widget(self.client.get("/")))
         self.write("analysis.json", sample(advice="raise_peak", median_mist_peak=54.0))
         self.assertIn("A longer mist", self.widget(self.client.get("/")))
+
+    def test_ok_without_a_measured_peak_does_not_crash(self):
+        # Review of #128: advice "ok" with median_mist_peak null used to
+        # format None and take the whole status page down with a 500.
+        self.write_status()
+        self.write("analysis.json", sample(median_mist_peak=None, mists_detected=0))
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("No mists were detected", self.widget(resp))
+
+    def test_aim_advice_wording(self):
+        self.write_status()
+        self.write("analysis.json", sample(advice="aim", median_mist_peak=None, mists_detected=0))
+        w = self.widget(self.client.get("/"))
+        self.assertIn("Aim for about 57%", w)
+        self.assertNotIn("already reach", w)
+
+    def test_live_zero_lux_is_shown_as_now(self):
+        self.write("status.json", {"generated_at": time.time(), "sources": {
+            "dht": {"state": "live", "suspect": False, "fake": False, "age_s": 1.0,
+                    "value": {"temp_c": 25.0, "rh": 57.0}},
+            "light": {"state": "live", "suspect": False, "fake": False, "age_s": 0.5,
+                      "value": {"lux": 0.0}}}})
+        self.write("analysis.json", sample())
+        html = self.client.get("/").data.decode()
+        self.assertEqual(html.count(charts.COLOR_NOW), 3)
+        self.assertNotIn("no live reading", html)
+
+    def test_below_minimum_uses_the_band_for_now(self):
+        self.write_status()
+        self.write("analysis.json", sample(rh_min_now=45.0, minutes_to_below_min=0))
+        self.assertIn("Already below 45%", self.widget(self.client.get("/")))
 
     def test_insufficient_data_says_so_without_numbers(self):
         self.write_status()

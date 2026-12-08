@@ -9,13 +9,13 @@
     {% if pred.ok and pred.available and charts.any_fake(pred.hours, metric) %}<span class="badge-fake">FAKE</span>{% endif %}
   </div>
   {% if pred.ok and pred.available %}
-    {{ charts.chart(pred.hours, metric, current if current not in (none, false) else none, unit) }}
+    {{ charts.chart(pred.hours, metric, current, unit, pred.lamp_schedule) }}
     <div class="spark-legend">
       <span class="lg-actual">measured (hourly mean)</span>
       {% if metric == "rh" %}<span class="lg-rec">recommended</span>
       {% elif metric == "temp" %}<span class="lg-band">target band</span>
       {% else %}{% if pred.lamp_schedule %}<span class="lg-lamp">lamp scheduled on</span>{% endif %}{% endif %}
-      {% if current not in (none, false) %}<span class="lg-now">now</span>{% else %}<span class="verdict-unknown">no live reading</span>{% endif %}
+      {% if current is not none %}<span class="lg-now">now</span>{% else %}<span class="verdict-unknown">no live reading</span>{% endif %}
     </div>
   {% else %}
     <p class="verdict-unknown">Chart unavailable: {{ pred.reason }}</p>
@@ -52,17 +52,17 @@
       </div>
       {% if pred.predicted_low_rh is not none %}
       <div>
-        <div class="predict-value {{ 'verdict-too_low' if pred.predicted_low_rh < pred.rh_min else '' }}">
+        <div class="predict-value {{ 'verdict-too_low' if pred.rh_min_now is not none and pred.predicted_low_rh < pred.rh_min_now else '' }}">
           {{ "%.0f"|format(pred.predicted_low_rh) }}%</div>
         <div class="predict-label">predicted low before the next mist</div>
       </div>
       {% endif %}
     </div>
     <p class="predict-advice">
-    {% if pred.advice == "ok" %}
+    {% if pred.advice == "ok" and pred.median_mist_peak is not none %}
       Your mists already reach about {{ "%.0f"|format(pred.median_mist_peak) }}%, enough to stay at or above
       {{ "%.0f"|format(pred.rh_min) }}% until the next one. Keep the current routine.
-    {% elif pred.advice == "raise_peak" %}
+    {% elif pred.advice == "raise_peak" and pred.median_mist_peak is not none %}
       Mists currently peak around {{ "%.0f"|format(pred.median_mist_peak) }}%. A longer mist that reaches about
       {{ "%.0f"|format(pred.recommended_rh_after_mist) }}% would keep humidity at or above
       {{ "%.0f"|format(pred.rh_min) }}% until the next one.
@@ -70,6 +70,10 @@
       Humidity falls too fast for one mist to last {{ "%.0f"|format(pred.interval_min) }} minutes inside
       {{ "%.0f"|format(pred.rh_min) }}-{{ "%.0f"|format(pred.rh_max) }}%. Misting about every
       {{ "%.0f"|format(pred.suggested_interval_min) }} minutes would.
+    {% elif pred.advice in ("aim", "ok", "raise_peak") %}
+      Aim for about {{ "%.0f"|format(pred.recommended_rh_after_mist) }}% right after each mist to stay at or above
+      {{ "%.0f"|format(pred.rh_min) }}% until the next one. No mists were detected in the last 24 hours to
+      compare that with.
     {% elif pred.advice == "not_drying" %}
       Humidity is not falling between mists, so anything at or above
       {{ "%.0f"|format(pred.recommended_rh_after_mist) }}% is fine.
@@ -81,9 +85,10 @@
         {% if pred.next_mist_known %}Next mist expected around {{ (now + pred.horizon_min * 60)|clock }}
         ({{ pred.horizon_min }} min).{% else %}No mist seen yet, so this assumes a full
         {{ "%.0f"|format(pred.interval_min) }}-minute interval.{% endif %}
-        {% if pred.minutes_to_below_min == 0 %}<span class="verdict-too_low">Already below {{ "%.0f"|format(pred.rh_min) }}%.</span>
+        {% set floor = pred.rh_min_now if pred.rh_min_now is not none else pred.rh_min %}
+        {% if pred.minutes_to_below_min == 0 %}<span class="verdict-too_low">Already below {{ "%.0f"|format(floor) }}%.</span>
         {% elif pred.minutes_to_below_min > 0 and pred.minutes_to_below_min < pred.horizon_min %}
-        <span class="verdict-too_low">Expected to drop below {{ "%.0f"|format(pred.rh_min) }}% in about
+        <span class="verdict-too_low">Expected to drop below {{ "%.0f"|format(floor) }}% in about
           {{ pred.minutes_to_below_min }} min.</span>{% endif %}</li>
       {% else %}
       <li>No current humidity reading, so no prediction for the next few hours.</li>
@@ -190,10 +195,10 @@
     {% if s.age_s is not none %}<p>Last sample {{ "%.0f"|format(s.age_s) }}s ago.</p>{% endif %}
     {% set live = s.state == "live" and not s.suspect %}
     {% if src == "dht" %}
-      {{ chart_block("rh", "Humidity", live and s.value.rh, "%") }}
-      {{ chart_block("temp", "Temperature", live and s.value.temp_c, "°C") }}
+      {{ chart_block("rh", "Humidity", s.value.rh if live else none, "%") }}
+      {{ chart_block("temp", "Temperature", s.value.temp_c if live else none, "°C") }}
     {% else %}
-      {{ chart_block("lux", "Light", live and s.value.lux, " lx") }}
+      {{ chart_block("lux", "Light", s.value.lux if live else none, " lx") }}
     {% endif %}
   </div>
   {% endfor %}

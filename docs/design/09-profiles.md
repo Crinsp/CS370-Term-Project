@@ -29,7 +29,7 @@ The directory defaults to `~/.local/share/cs370/data/profiles`. Plain text, so a
 | `ac_setpoint_c`, `ac_range_c` | no, both or neither | room AC setpoint and its swing (plus or minus) | 10 to 35; 0 to 10 |
 | `sunlight` | no | `none`, `indirect` or `direct` | absent means unknown, which is not `none` |
 | `lamp_on_hour`, `lamp_off_hour` | no, both or neither | tank lamp schedule, local hour | whole hours 0 to 23, not equal |
-| `mist_every_min`, `mist_run_s` | no, both or neither | the keeper's humidifier schedule (the device never runs it; the analysis uses it to predict the RH low point between mists, [section 10](10-analysis.md)) | whole numbers: 10 to 1440 minutes; 1 to 3600 seconds, shorter than the interval |
+| `mist_every_min`, `mist_run_s` | no, both or neither | the keeper's humidifier schedule (the device never runs it; the analysis uses it to predict the RH low point between mists, [section 10](10-analysis.md)) | whole numbers: 60 to 1440 minutes (a shorter interval can't be analysed); 1 to 3600 seconds, shorter than the interval |
 | `location_label` | no | where the tank is; shown, never used in a calculation | UTF-8, at most 64 bytes |
 | `notes` | no | free text, shown only | UTF-8, at most 200 bytes |
 

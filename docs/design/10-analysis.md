@@ -24,24 +24,25 @@ There is no stored state. Each run (once a minute) recomputes everything from th
    - peak after a mist = `rh_min + 2 + |s| * I` (2 %RH margin for the DHT11's accuracy);
    - if that peak exceeds `rh_max`, no single mist can last the interval inside the band: suggest misting every `(rh_max - rh_min - 2) / |s|` minutes instead, and aim for `rh_max` after each mist;
    - the recommended average is the peak minus half the drop over one interval;
-   - the advice is `ok` if the measured mists already reach the peak (within 1 %RH), otherwise `raise_peak`;
+   - the advice is `ok` if the measured mists already reach the peak (within 1 %RH), otherwise `raise_peak`; with no mist detected to compare against, it is `aim` (the recommendation without a claim about the current mists);
+   - a suggested interval is never shorter than 60 minutes, the shortest interval whose dry-downs the method can still fit (the profile refuses shorter schedules for the same reason);
    - if RH falls slower than 0.05 %RH/h, the advice is `not_drying`;
    - with no usable dry-down or no known interval, the advice is `insufficient_data`, and nothing is recommended.
-5. **Predict.** The next mist is the last detected one plus whole intervals (a mist that a data gap hid still happened on the keeper's schedule). If no mist has been detected yet, assume a full interval and say so. The low before the next mist is `rh_now + s * minutes_to_next_mist`, using the current lamp state's rate. `rh_now` must be at most 10 minutes old, or there is no prediction.
+5. **Predict.** Night (lamp-off) minutes are judged against the profile's night RH band when it has one. The next mist is the last detected one plus whole intervals (a mist that a data gap hid still happened on the keeper's schedule). If no mist has been detected yet, assume a full interval and say so. The low before the next mist is `rh_now + s * minutes_to_next_mist`, using the current lamp state's rate. A rate flatter than 0.05 %RH/h counts as not falling (it is fitting noise). `rh_now` must be at most 10 minutes old, or there is no prediction.
 6. **Threshold alternative.** For "mist when RH < 50 %": each mist raises RH by about the median measured rise, and it then takes `rise / |s|` minutes to fall back, so the humidifier would run about that often.
 
 Every constant above is in `analysis.h`, with the reason next to it. They are judgment calls for this tank and sensor, not derived values.
 
 ## Output
 
-`$CS370_RUN_DIR/analysis.json`, atomically replaced each run (temp file, fsync, rename, like the hub's `status.json`). It always has `generated_at`, `available` and `advisory_only: true`. When unavailable (no active profile, profile invalid, clock not set) it carries a plain `reason`. Otherwise it has the advice, the numbers above (`null` when unknown), the counts behind them (mists, dry-downs) and 24 hourly entries: the measured means, the recommended RH for that hour (the recommended peak decaying at the fitted rate since the hour's last mist, floored at `rh_min`), the temperature target band for that hour (night band when the lamp is off), and whether the lamp was scheduled on.
+`$CS370_RUN_DIR/analysis.json`, atomically replaced each run (temp file, fsync, rename, like the hub's `status.json`). It always has `generated_at`, `available` and `advisory_only: true`. When unavailable (no active profile, profile invalid, clock not set) it carries a plain `reason`. Otherwise it has the advice, the numbers above (`null` when unknown), the counts behind them (mists, dry-downs) and 24 hourly entries: the measured means, the recommended RH for that hour (the recommended peak decaying at the fitted rate since the peak of the hour's last mist, floored at that hour's band minimum), the temperature target band for that hour (night band when the lamp is off), and whether the lamp was scheduled on.
 
 The dashboard treats a file older than 180 s as unavailable and says so.
 
 ## Logs (for the soak and the evaluation)
 
 - `analysis start ...` and `analysis alive runs=... rows=... rejected=... available=... advice=... mists=... fake=... rss_kb=...` every 30 s;
-- `analysis mist detected at=<unix> rise=... peak=...` once per new mist;
+- `analysis mist detected at=<unix> rise=... peak=...` once per new mist, with that mist's own rise and peak (mists already in the window when the daemon starts are not re-logged);
 - `analysis hourly rh_now=... predicted_low=... horizon_min=... rec_after_mist=... ...` once per wall-clock hour;
 - `analysis advice X -> Y`, `analysis available ...`, `analysis unavailable: <reason>` on changes only.
 

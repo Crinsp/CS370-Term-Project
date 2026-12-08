@@ -12,6 +12,7 @@ const char *an_advice_name(enum an_advice a)
     case AN_RAISE_PEAK:      return "raise_peak";
     case AN_MIST_MORE_OFTEN: return "mist_more_often";
     case AN_NOT_DRYING:      return "not_drying";
+    case AN_AIM:             return "aim";
     case AN_INSUFFICIENT:    break;
     }
     return "insufficient_data";
@@ -163,33 +164,37 @@ static void recommend(const struct an_input *in, struct an_result *out)
         return;
     }
     out->rec_avg = out->rec_peak - drop / 2.0;
-    out->advice = !isnan(out->median_peak) && out->median_peak < out->rec_peak - 1.0
-                      ? AN_RAISE_PEAK
-                      : AN_OK;
+    /* "ok" claims the mists already reach the peak: only with mists measured. */
+    if (isnan(out->median_peak))
+        out->advice = AN_AIM;
+    else
+        out->advice = out->median_peak < out->rec_peak - 1.0 ? AN_RAISE_PEAK : AN_OK;
 }
 
 /* RH a minute at index i "should" read: the recommended peak decaying at
- * the fitted rate since the last mist at or before i, never below the
- * minimum. Without a mist to anchor to, the cycle average. */
+ * the fitted rate since the peak of the last mist at or before i, never
+ * below that minute's band minimum. Without a mist to anchor to, the cycle
+ * average. */
 static double rec_at(const struct an_input *in, const struct an_result *out, size_t i,
-                     const size_t *starts, size_t n_mists)
+                     const size_t *peaks, size_t n_mists)
 {
     double s = in->day[i] ? out->slope_day : out->slope_night;
+    double floor_rh = in->day[i] ? in->rh_min : in->night_rh_min;
     size_t k = n_mists;
 
     if (out->advice == AN_INSUFFICIENT)
         return NAN;
     if (isnan(s))
         s = steeper(out->slope_day, out->slope_night);
-    while (k > 0 && starts[k - 1] > i)
+    while (k > 0 && peaks[k - 1] > i)
         k--;
     if (k == 0 || out->advice == AN_NOT_DRYING || isnan(s) || s >= 0)
         return out->rec_avg;
-    double r = out->rec_peak + s * (double)(i - starts[k - 1]);
-    return r < in->rh_min ? in->rh_min : r;
+    double r = out->rec_peak + s * (double)(i - peaks[k - 1]);
+    return r < floor_rh ? floor_rh : r;
 }
 
-static void hourly(const struct an_input *in, size_t n, const size_t *starts, size_t n_mists,
+static void hourly(const struct an_input *in, size_t n, const size_t *peaks, size_t n_mists,
                    struct an_result *out)
 {
     for (size_t h = 0; h < AN_HOURS; h++) {
@@ -213,14 +218,14 @@ static void hourly(const struct an_input *in, size_t n, const size_t *starts, si
             }
             *dst[m] = cnt ? sum / (double)cnt : NAN;
         }
-        o->rh_rec = lo < n ? rec_at(in, out, mid < n ? mid : n - 1, starts, n_mists) : NAN;
+        o->rh_rec = lo < n ? rec_at(in, out, mid < n ? mid : n - 1, peaks, n_mists) : NAN;
     }
 }
 
 static void predict(const struct an_input *in, size_t n, const size_t *starts, size_t n_mists,
                     struct an_result *out)
 {
-    double s;
+    double s, rh_min;
     uint32_t horizon_s;
 
     for (size_t i = n; i > 0; i--) {
@@ -238,6 +243,8 @@ static void predict(const struct an_input *in, size_t n, const size_t *starts, s
     s = in->day[n - 1] ? out->slope_day : out->slope_night;
     if (isnan(s))
         s = steeper(out->slope_day, out->slope_night);
+    rh_min = in->day[n - 1] ? in->rh_min : in->night_rh_min;
+    out->rh_min_now = rh_min;
 
     /* Next mist: the last detected one plus whole intervals (a mist missed
      * by a data gap still happened on the keeper's schedule). Without a
@@ -255,14 +262,20 @@ static void predict(const struct an_input *in, size_t n, const size_t *starts, s
         horizon_s = (uint32_t)(out->interval_min * 60.0);
     }
     out->horizon_min = (int32_t)(horizon_s / 60);
-    if (s >= 0) {
+    /* A slope flatter than AN_FLAT_PER_MIN is fitting noise, not drying (and
+     * dividing by it could overflow the int32 below). */
+    if (s > -AN_FLAT_PER_MIN) {
         out->predicted_low = out->rh_now;
-        out->minutes_to_below_min = out->rh_now < in->rh_min ? 0 : -1;
+        out->minutes_to_below_min = out->rh_now < rh_min ? 0 : -1;
         return;
     }
     out->predicted_low = out->rh_now + s * (double)out->horizon_min;
-    out->minutes_to_below_min =
-        out->rh_now <= in->rh_min ? 0 : (int32_t)((out->rh_now - in->rh_min) / -s);
+    if (out->rh_now <= rh_min) {
+        out->minutes_to_below_min = 0;
+    } else {
+        double m = (out->rh_now - rh_min) / -s;
+        out->minutes_to_below_min = m > (double)INT32_MAX ? INT32_MAX : (int32_t)m;
+    }
 }
 
 void an_run(const struct an_input *in, struct an_result *out)
@@ -272,9 +285,9 @@ void an_run(const struct an_input *in, struct an_result *out)
     size_t n = 0;
 
     memset(out, 0, sizeof(*out));
-    out->median_rise = out->median_peak = NAN;
+    out->median_rise = out->median_peak = out->last_rise = out->last_peak = NAN;
     out->slope_day = out->slope_night = NAN;
-    out->interval_min = out->rh_now = NAN;
+    out->interval_min = out->rh_now = out->rh_min_now = NAN;
     out->rec_peak = out->rec_avg = out->suggested_interval_min = NAN;
     out->threshold_every_min = out->predicted_low = NAN;
     out->horizon_min = out->minutes_to_below_min = -1;
@@ -293,8 +306,11 @@ void an_run(const struct an_input *in, struct an_result *out)
         rises[k] = in->rh.v[peaks[k]] - in->rh.v[starts[k]];
         tops[k] = in->rh.v[peaks[k]];
     }
-    if (out->n_mists > 0)
+    if (out->n_mists > 0) {
         out->last_mist_s = in->start_s + (uint32_t)starts[out->n_mists - 1] * 60;
+        out->last_rise = rises[out->n_mists - 1];
+        out->last_peak = tops[out->n_mists - 1];
+    }
     out->median_rise = median(rises, out->n_mists);
     out->median_peak = median(tops, out->n_mists);
 
@@ -311,5 +327,5 @@ void an_run(const struct an_input *in, struct an_result *out)
     fit_segments(in, n, starts, peaks, out->n_mists, out);
     recommend(in, out);
     predict(in, n, starts, out->n_mists, out);
-    hourly(in, n, starts, out->n_mists, out);
+    hourly(in, n, peaks, out->n_mists, out);
 }

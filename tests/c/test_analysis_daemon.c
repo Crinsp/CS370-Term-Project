@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -214,6 +215,56 @@ static void case_no_profile(void)
     finish_case(before);
 }
 
+/* The heartbeat's rss_kb is this process's own memory, not a peak carried
+ * across exec. systemd starts a service through systemd-executor, which
+ * grows to about 12 MB and then execs the daemon; with getrusage's
+ * ru_maxrss every daemon on the Pi reported that 12324 kB forever. Here
+ * the child touches 64 MB before its exec, the same shape: the daemon must
+ * still report its own few MB. */
+static void case_rss_is_own(void)
+{
+    int before = failures;
+    pid_t pid;
+    const char *p, *last = NULL;
+    long rss = -1;
+
+    use_case_dir("rss");
+    pid = fork();
+    if (pid == 0) {
+        size_t big = 64u << 20;
+        char *mem = malloc(big);
+        int fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (!mem || fd < 0 || dup2(fd, STDERR_FILENO) < 0)
+            _exit(127);
+        close(fd);
+        /* Resident, then dropped by the exec. Through volatile: at -O2 an
+         * unread memset (and the malloc) are optimised away entirely. */
+        for (size_t i = 0; i < big; i += 4096)
+            ((volatile char *)mem)[i] = 1;
+        /* The kernel batches RSS counters per task; getrusage() syncs them,
+         * as a long-running systemd-executor's have been by the time it
+         * execs. Without it the peak is not visible across exec at all. */
+        struct rusage ru;
+        if (getrusage(RUSAGE_SELF, &ru) != 0)
+            _exit(127);
+        execl(ANALYSIS_BIN, "analysis", (char *)NULL);
+        _exit(127);
+    }
+    CHECK(pid > 0);
+    if (pid <= 0)
+        return;
+    for (int i = 0; i < 500 && count_in(log_path, "analysis alive ") == 0; i++)
+        sleep_ms(10);
+    for (p = slurp(log_path); (p = strstr(p, "rss_kb=")) != NULL; p++)
+        last = p;
+    if (last)
+        rss = strtol(last + strlen("rss_kb="), NULL, 10);
+    CHECK(rss > 0);
+    CHECK(rss < 32 * 1024);
+    CHECK(stop(pid) == 0);
+    finish_case(before);
+}
+
 static void case_live_result(void)
 {
     int before = failures;
@@ -242,7 +293,9 @@ static void case_live_result(void)
     CHECK(hours == 24);
     CHECK(count_in(log_path, "analysis available profile=tank") == 1);
     CHECK(count_in(log_path, "analysis hourly ") >= 1);
-    CHECK(count_in(log_path, "analysis mist detected at=") >= 1);
+    /* The mists in the data were there before the daemon started: the first
+     * run notes them without logging, so a restart can't re-count them. */
+    CHECK(count_in(log_path, "analysis mist detected at=") == 0);
     CHECK(stop(pid) == 0);
     finish_case(before);
 }
@@ -332,6 +385,7 @@ int main(void)
         return 1;
     }
     case_no_profile();
+    case_rss_is_own();
     case_live_result();
     case_fake_rows();
     case_bad_profile_and_bad_row();
