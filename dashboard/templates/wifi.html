@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Wi-Fi - Koba Cage{% endblock %}
+{% block content %}
+<h1>Wi-Fi</h1>
+{% if message %}<p>{{ message }}</p>{% endif %}
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if wifi.error and not wifi.available %}
+<p class="error">Wi-Fi status unavailable: {{ wifi.error }}</p>
+{% else %}
+<div class="card">
+  {% if wifi.current %}
+  <p>Connected to <strong>{{ wifi.current.ssid }}</strong> (signal {{ wifi.current.signal }}%){% if wifi.ip %}, address {{ wifi.ip }}{% endif %}.</p>
+  {% else %}
+  <p class="error">Not connected to any Wi-Fi network.</p>
+  {% endif %}
+</div>
+<p>Joining a different network disconnects this page. Reconnect to the same
+network as the Pi and open its new address.</p>
+<div class="card">
+  <form method="post" action="{{ url_for('wifi_connect') }}">
+    <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
+    <table>
+      <tr><th>Network</th><th>Signal</th><th></th></tr>
+      {% for n in wifi.networks %}
+      <tr>
+        <td><label><input type="radio" name="ssid" value="{{ n.ssid }}" required> {{ n.ssid }}{% if n.active %} (current){% endif %}</label></td>
+        <td>{{ n.signal }}%</td>
+        <td>{% if n.secure %}password{% else %}open{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3">No networks in range.</td></tr>
+      {% endfor %}
+    </table>
+    <p><label>Password <input type="password" name="password" autocomplete="off"></label></p>
+    <button type="submit">Connect</button>
+  </form>
+</div>
+{% endif %}
+{% endblock %}

@@ -20,7 +20,7 @@ import secrets
 
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 
-from dashboard import api, auth, status
+from dashboard import api, auth, status, wifi
 from tools import profile as pf
 
 NEW_PROFILE_TEMPLATE = """format=1
@@ -127,6 +127,20 @@ def create_app() -> Flask:
     def api_history():
         code, body = api.handle_history(request.args)
         return body, code
+
+    @app.route("/wifi")
+    def wifi_page():
+        return render_template("wifi.html", wifi=wifi.read_wifi(), message=None, error=None)
+
+    @app.route("/wifi/connect", methods=["POST"])
+    def wifi_connect():
+        message = error = None
+        try:
+            message = wifi.connect(request.form.get("ssid", ""), request.form.get("password", ""))
+        except wifi.WifiError as e:
+            error = str(e)
+        return render_template("wifi.html", wifi=wifi.read_wifi(), message=message,
+                               error=error), (400 if error else 200)
 
     @app.route("/profiles")
     def profiles_list():
