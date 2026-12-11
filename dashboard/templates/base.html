@@ -12,11 +12,32 @@
   <a href="{{ url_for('index') }}">Status</a>
   <a href="{{ url_for('history_page') }}">History</a>
   <a href="{{ url_for('profiles_list') }}">Profiles</a>
-  <a href="{{ url_for('wifi_page') }}">Wi-Fi</a>
+  <a href="{{ url_for('password_change') }}">Password</a>
   <form method="post" action="{{ url_for('logout') }}">
     <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
     <button type="submit" class="secondary">Log out</button>
   </form>
+</nav>
+<nav class="tabs">
+  {% if profiles_unavailable %}
+  <span class="tabs-unavailable">Profiles unavailable</span>
+  {% else %}
+    {% if tab_profiles and not active_profile %}
+    <span class="tabs-unavailable">No active profile</span>
+    {% endif %}
+    {% for name in tab_profiles %}
+      {% if name == active_profile %}
+      <span class="tab tab-active">{{ name }}</span>
+      {% else %}
+      <form method="post" action="{{ url_for('profiles_activate', name=name) }}" class="tab-form">
+        <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
+        <input type="hidden" name="next" value="{{ tab_next or '' }}">
+        <button type="submit" class="tab">{{ name }}</button>
+      </form>
+      {% endif %}
+    {% endfor %}
+    <a class="tab tab-new" href="{{ url_for('profiles_new') }}" title="Track another animal">+</a>
+  {% endif %}
 </nav>
 {% endif %}
 <main>

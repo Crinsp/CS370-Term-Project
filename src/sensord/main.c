@@ -24,9 +24,15 @@
  * it briefly; fixing that is ipc.c's call, shared with hub and store, and
  * out of this change's scope.
  *
+ * Missing hardware is not a startup failure (issue #81): with no dht11 IIO
+ * device or no TSL2591, sensord stays up, sends a MISSING record every
+ * period (so the hub and dashboard can say the source is dead), and
+ * retries finding/initializing the device with backoff, 500 ms doubling
+ * to 8 s, logging only on an actual attempt.
+ *
  * Signals: SIGTERM/SIGINT stop it; SIGUSR1 prints a heartbeat line now.
- * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup, poll or clock
- * failure, 2 on a bad command line.
+ * Exit codes: 0 after SIGTERM/SIGINT, 1 on a startup (run dir, signals),
+ * poll or clock failure, 2 on a bad command line.
  *
  * File layout (each section only uses what is defined above it):
  *   1. constants and types   4. fake/real generators   7. poll loop
@@ -51,6 +57,7 @@
 #include "ipc.h"
 #include "light_i2c.h"
 #include "record.h"
+#include "rss.h"
 
 /* ------------------------------------------------------------------------
  * 1. Constants and types
@@ -145,6 +152,8 @@ struct sensord {
     int16_t last_temp_c;        /* real DHT: previous sample, for the rate-of-change check */
     uint16_t last_rh;
     int light_fd;               /* real light: open TSL2591 fd (light_i2c_init()), or -1 */
+    struct cs370_backoff hw_backoff; /* real dht/light: device find/init retry delay */
+    uint64_t next_hw_retry_ns;  /* earliest next find/init attempt while the device is absent */
     uint32_t light_not_ready_streak; /* real light: consecutive LIGHT_NOT_READY results */
     char hub_path[PATH_MAX];
 };
@@ -289,6 +298,22 @@ static uint32_t dht_miss_forget_streak(void)
     return v;
 }
 
+/* A device find/init attempt just failed: no new attempt before the next
+ * backoff delay (500 ms doubling to 8 s), so an absent sensor costs one
+ * log line per attempt, not one per sample. */
+static void hw_retry_later(struct sensord *s, uint64_t now)
+{
+    s->next_hw_retry_ns = now + cs370_backoff_next(&s->hw_backoff) * NS_PER_MS;
+}
+
+/* A device find/init attempt succeeded: the next failure starts the backoff
+ * from its minimum again. */
+static void hw_retry_reset(struct sensord *s)
+{
+    cs370_backoff_reset(&s->hw_backoff);
+    s->next_hw_retry_ns = 0;
+}
+
 /* ------------------------------------------------------------------------
  * 3. Signals
  * ---------------------------------------------------------------------- */
@@ -390,6 +415,28 @@ static int dht_suspect(const struct sensord *s, int16_t temp_c, uint16_t rh)
     return 0;
 }
 
+/* Looks for the dht11 IIO device, at most once per backoff delay. Returns 1
+ * once s->dht_dir names it, 0 while it is still absent (or it is not yet
+ * time to look again). A failed attempt logs the fixed DESIGN.md line with
+ * errno appended, so a permissions problem or a mid-scan readdir() error
+ * isn't indistinguishable from a plain missing overlay. */
+static int dht_find(struct sensord *s, uint64_t now)
+{
+    if (now < s->next_hw_retry_ns)
+        return 0;
+    if (dht_iio_find(s->dht_dir, sizeof(s->dht_dir), dht_iio_base()) != 0) {
+        int e = errno;
+
+        s->dht_dir[0] = '\0';
+        fprintf(stderr, "sensord dht no iio device errno=%d (%s)\n", e, strerror(e));
+        hw_retry_later(s, now);
+        return 0;
+    }
+    fprintf(stderr, "sensord dht iio device found %s\n", s->dht_dir);
+    hw_retry_reset(s);
+    return 1;
+}
+
 /* Fills r with one real DHT11 reading via dht_iio_read(), zero-filled per
  * record.h's rules. A failed read becomes a MISSING record (CLAUDE.md:
  * never a zero reading standing in for "no reading") and is counted and
@@ -420,6 +467,11 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
     r->wall_s = wall;
     r->source = CS370_SOURCE_DHT;
 
+    if (s->dht_dir[0] == '\0' && !dht_find(s, mono)) {
+        r->flags = CS370_FLAG_MISSING; /* no device yet (issue #81) */
+        cs370_record_seal(r);
+        return;
+    }
     if (dht_iio_read(s->dht_dir, &temp_c, &rh) != 0) {
         int e = errno;
 
@@ -457,7 +509,9 @@ static void dht_real_sample(struct sensord *s, struct cs370_record *r, uint64_t 
 /* Fills r with one real TSL2591 reading. If s->light_fd is down (never
  * opened successfully, or closed after a previous failure), reinit is
  * attempted first, right here before the read -- DESIGN.md's
- * failure-mode table's "reinit device". light_decide() (light_i2c.c)
+ * failure-mode table's "reinit device" -- but no sooner than the init
+ * backoff allows (an unplugged sensor is retried at 500 ms doubling to
+ * 8 s, not logged at the 2 Hz sample rate). light_decide() (light_i2c.c)
  * turns the read into one of: a good reading (lux filled, SUSPECT if
  * saturated -- the only SUSPECT rule issue #31 asks for, docs/DESIGN.md
  * section 4); LIGHT_NOT_READY, logged as "light not ready yet" and not
@@ -482,15 +536,22 @@ static void light_real_sample(struct sensord *s, struct cs370_record *r, uint64_
     r->source = CS370_SOURCE_LIGHT;
 
     if (s->light_fd < 0) {
+        if (mono < s->next_hw_retry_ns) {
+            r->flags = CS370_FLAG_MISSING; /* backing off between init attempts */
+            cs370_record_seal(r);
+            return;
+        }
         s->light_fd = light_i2c_init(light_i2c_bus());
         if (s->light_fd < 0) {
             int e = errno;
 
             fprintf(stderr, "light err errno=%d (%s) step=init\n", e, strerror(e));
+            hw_retry_later(s, mono);
             r->flags = CS370_FLAG_MISSING;
             cs370_record_seal(r);
             return;
         }
+        hw_retry_reset(s);
     }
 
     rc = light_i2c_read_channels(s->light_fd, &c0, &c1);
@@ -549,8 +610,10 @@ static void log_drops(struct sensord *s, uint64_t now, int force)
 
 static void heartbeat(struct sensord *s, uint64_t now)
 {
-    fprintf(stderr, "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=%d\n",
-            s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down", s->fake);
+    fprintf(stderr,
+            "sensord %s alive sent=%" PRIu64 " dropped=%" PRIu64 " hub=%s fake=%d rss_kb=%ld\n",
+            s->src->name, s->sent, s->dropped, s->hub_fd >= 0 ? "up" : "down", s->fake,
+            cs370_rss_kb());
     s->next_heartbeat_ns = now + HEARTBEAT_NS;
 }
 
@@ -771,18 +834,17 @@ static int sensord_run(struct sensord *s)
  * 8. Lifecycle
  * ---------------------------------------------------------------------- */
 
-/* Puts s in its start state (hub_fd -1, backoff at its minimum, fake state
- * at a plausible mid-range) and resolves hub.sock's path. When fake is 0,
- * also brings up that source's real backend: for dht, dht_iio_find() (no
- * matching device is a startup failure, logged with the exact line
- * DESIGN.md's failure-mode table gives for it); for light,
- * light_i2c_init() (any failure -- wrong/missing device, bad ID register
- * -- is logged as `light err errno=<n>`, that table's line for an I2C
- * error, and is a startup failure the same way). Returns 0, or -1 on any
- * of the above (each case already logged by the failing call). On a
- * failure, no fd of s's own is left open: dht_iio_find() does not open
- * one at all, and light_i2c_init() closes its own fd internally before
- * returning -1. */
+/* Puts s in its start state (hub_fd -1, backoffs at their minimum, fake
+ * state at a plausible mid-range) and resolves hub.sock's path. When fake
+ * is 0, also tries once to bring up that source's real backend: for dht,
+ * dht_find(); for light, light_i2c_init() (any failure -- wrong/missing
+ * device, bad ID register -- is logged as `light err errno=<n>`, DESIGN.md
+ * failure-mode table's line for an I2C error). Neither is a startup
+ * failure (issue #81): the daemon starts anyway, sends MISSING records,
+ * and the sample functions retry with backoff. Returns 0, or -1 if the run
+ * dir or hub.sock path cannot be resolved (already logged).
+ * light_i2c_init() closes its own fd before returning -1, so a failed
+ * attempt leaves no fd of s's own open. */
 static int sensord_init(struct sensord *s, const struct source_cfg *src, int fake)
 {
     char dir[PATH_MAX];
@@ -804,6 +866,7 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
     s->light_fd = -1;
     s->light_not_ready_streak = 0;
     cs370_backoff_reset(&s->backoff);
+    hw_retry_reset(s);
 
     if (cs370_run_dir(dir, sizeof(dir)) != 0 ||
         cs370_sock_path(s->hub_path, sizeof(s->hub_path), dir, CS370_HUB_SOCK) != 0)
@@ -812,23 +875,15 @@ static int sensord_init(struct sensord *s, const struct source_cfg *src, int fak
     if (fake)
         return 0;
 
-    if (src->id == CS370_SOURCE_DHT &&
-        dht_iio_find(s->dht_dir, sizeof(s->dht_dir), dht_iio_base()) != 0) {
-        int e = errno;
-
-        /* Fixed prefix for DESIGN.md's failure-mode table; errno
-         * appended so a permissions problem or a mid-scan readdir()
-         * error isn't indistinguishable from a plain missing overlay. */
-        fprintf(stderr, "sensord dht no iio device errno=%d (%s)\n", e, strerror(e));
-        return -1;
-    }
-    if (src->id == CS370_SOURCE_LIGHT) {
+    if (src->id == CS370_SOURCE_DHT) {
+        (void)dht_find(s, now_ns());
+    } else {
         s->light_fd = light_i2c_init(light_i2c_bus());
         if (s->light_fd < 0) {
             int e = errno;
 
             fprintf(stderr, "light err errno=%d (%s) step=init\n", e, strerror(e));
-            return -1;
+            hw_retry_later(s, now_ns());
         }
     }
     return 0;

@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from dashboard import api
 from tools import history as h
@@ -246,6 +247,17 @@ class ApiTests(RollupDirCase):
             status, body = api.handle_history({k: str(v) for k, v in q.items()}, self.data_dir, self.NOW)
             self.assertEqual(status, 400, q)
             self.assertIn("error", body)
+
+    def test_read_error_is_a_500_without_a_path(self):
+        # Issue #98: log the OSError (it holds absolute paths), send a generic message.
+        err = PermissionError(13, "Permission denied", os.path.join(self.data_dir, "rollup"))
+        with mock.patch("dashboard.api.hist.history", side_effect=err), \
+                mock.patch("sys.stderr") as stderr:
+            status, body = self.get(metric="rh")
+        self.assertEqual(status, 500)
+        self.assertNotIn(self.data_dir, body["error"])
+        logged = "".join(c.args[0] for c in stderr.write.call_args_list)
+        self.assertIn(self.data_dir, logged)
 
     def test_no_history_yet_is_one_gap_with_a_message(self):
         os.rmdir(self.rollup)

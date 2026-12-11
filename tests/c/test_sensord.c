@@ -249,6 +249,36 @@ static int wait_dropped(pid_t pid, uint64_t min)
     return 0;
 }
 
+/* The 48-hour soak needs memory in every heartbeat, not just event counts
+ * (src/common/rss.h). sensord_status()'s sscanf (above) already stops
+ * parsing before this field, so nothing else catches it silently being
+ * dropped without a dedicated check. No hub needed: the heartbeat reports
+ * hub=down either way. */
+static void test_heartbeat_reports_rss(void)
+{
+    int before = failures;
+    pid_t pid = -1;
+    struct sensord_status s;
+
+    use_run_dir("heartbeat-rss");
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    /* "sensord dht start" is the first line sensord_run() prints, and
+     * main() only reaches sensord_run() after install_signals() already
+     * succeeded -- sending SIGUSR1 any earlier risks the window between
+     * execve() returning and the new image's own sigaction() call, where
+     * SIGUSR1's default action (terminate) still applies. */
+    for (int i = 0; i < 200 && !log_has("sensord dht start"); i++)
+        sleep_ms(10);
+    CHECK(log_has("sensord dht start"));
+    if (pid > 0) {
+        CHECK(sensord_status(pid, &s) == 0);
+        CHECK(log_has(" rss_kb="));
+    }
+    CHECK(stop_sensord(pid) == 0);
+    finish_run_dir(before);
+}
+
 /* The hub is up from the start: every record received is valid, carries
  * FAKE, has the right source, and seq is consecutive from 0. light runs
  * fast enough (2 Hz) that a short test sees several of them. */
@@ -523,60 +553,205 @@ static void set_dht_channel(const char *iio_base, const char *channel, const cha
         CHECK(unlink(path) == 0);
 }
 
+/* 1 if pid is still running (has not exited or been reaped). */
+static int still_running(pid_t pid)
+{
+    int st;
+
+    return pid > 0 && waitpid(pid, &st, WNOHANG) == 0;
+}
+
 /* CS370_FAKE_SENSORS=0 for dht with no matching iio device (CS370_DHT_IIO_BASE
  * points at an empty temp dir, standing in for a Pi with no dht11 overlay
- * loaded): sensord logs the exact failure-mode-table line and exits 1,
- * before ever creating hub.sock. */
+ * loaded). Issue #81: this is not a startup failure any more. sensord logs
+ * the failure-mode-table line, stays up, and sends a sealed MISSING record
+ * every period (so the hub can mark DHT dead), retrying the search with
+ * backoff rather than on every sample; SIGTERM still exits 0. (This test
+ * used to require exit 1; the required behavior changed, see DESIGN.md's
+ * failure-mode table.) */
 static void test_dht_real_no_device(void)
 {
     int before = failures;
     char iio_base[300];
-    pid_t pid;
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
 
     use_run_dir("dht-no-device");
     snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
     if (mkdir(iio_base, 0700) != 0)
         perror("mkdir iio_base");
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
     setenv("CS370_FAKE_SENSORS", "0", 1);
     setenv("CS370_DHT_IIO_BASE", iio_base, 1);
     pid = start_sensord("dht");
     CHECK(pid > 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    /* Two periods (0.5 Hz): two MISSING records, consecutive seq. */
+    for (uint32_t i = 0; i < 2; i++) {
+        int rc = recv_timeout(fds[1], &r, 5000);
+        CHECK(rc == 1);
+        if (rc != 1)
+            goto out;
+        CHECK(cs370_record_valid(&r));
+        CHECK(r.source == CS370_SOURCE_DHT);
+        CHECK(r.flags & CS370_FLAG_MISSING);
+        CHECK(r.temp_c == 0 && r.rh == 0);
+        CHECK(r.seq == i);
+    }
+    CHECK(still_running(pid));
+    CHECK(log_has("sensord dht no iio device errno="));
+    /* Backoff: at most one search per sample after the first, never a
+     * burst (init + 2 samples = 3 attempts at the very most). */
+    CHECK(log_count("sensord dht no iio device") <= 3);
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
     if (pid > 0)
-        CHECK(wait_exit(pid, 3000) == 1);
-    CHECK(access(hub_sock, F_OK) != 0);
-    CHECK(log_has("sensord dht no iio device"));
+        stop_sensord(pid);
     unsetenv("CS370_DHT_IIO_BASE");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
     remove_tree(iio_base);
     finish_run_dir(before);
 }
 
 /* Light's equivalent of test_dht_real_no_device: CS370_FAKE_SENSORS=0
  * with CS370_LIGHT_I2C_BUS pointed at a path that does not exist at all
- * (standing in for a Pi with no TSL2591 wired up -- light_i2c_init()'s
- * open() fails immediately, before any fd could exist to leak). Checking
- * that no fd leaked from a step that opens one first and fails later
- * (open() succeeding, then I2C_SLAVE or the ID check failing) is done at
- * the unit level instead, directly against light_i2c_init() in
- * test_light_i2c.c: once this process has exited, /proc/<pid>/fd is
- * gone regardless of whether anything in it leaked, so that check isn't
- * meaningful here. */
+ * (standing in for a Pi with no TSL2591 wired up). sensord stays up and
+ * sends MISSING records at 2 Hz, but retries light_i2c_init() with backoff
+ * (500 ms, 1 s, 2 s, ...), so after four samples (~1.6 s) there have been
+ * at most three `light err ... step=init` lines; retrying on every sample,
+ * as before issue #81, would log five. Checking that no fd leaked from an
+ * init step that opens one first and fails later is done at the unit
+ * level, directly against light_i2c_init() in test_light_i2c.c. */
 static void test_light_real_no_device(void)
 {
     int before = failures;
     char bad_bus[340];
-    pid_t pid;
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
 
     use_run_dir("light-no-device");
     snprintf(bad_bus, sizeof(bad_bus), "%s/no-such-i2c-bus", run_dir);
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
     setenv("CS370_FAKE_SENSORS", "0", 1);
     setenv("CS370_LIGHT_I2C_BUS", bad_bus, 1);
     pid = start_sensord("light");
     CHECK(pid > 0);
-    if (pid > 0)
-        CHECK(wait_exit(pid, 3000) == 1);
-    CHECK(access(hub_sock, F_OK) != 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    for (uint32_t i = 0; i < 4; i++) {
+        int rc = recv_timeout(fds[1], &r, 3000);
+        CHECK(rc == 1);
+        if (rc != 1)
+            goto out;
+        CHECK(cs370_record_valid(&r));
+        CHECK(r.source == CS370_SOURCE_LIGHT);
+        CHECK(r.flags & CS370_FLAG_MISSING);
+        CHECK(r.lux == 0.0f);
+        CHECK(r.seq == i);
+    }
+    CHECK(still_running(pid));
     CHECK(log_has("light err errno="));
+    CHECK(log_count("step=init") <= 3);
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
     unsetenv("CS370_LIGHT_I2C_BUS");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    finish_run_dir(before);
+}
+
+/* Issue #81's other half: a dht11 device that shows up after sensord
+ * started (overlay loaded late, sensor plugged in) is picked up by the
+ * backed-off search, with no restart: MISSING records first, then a real
+ * reading. The tree is built under a staging name and rename()d into
+ * place, so sensord never sees a half-written device. */
+static void test_dht_device_appears_later(void)
+{
+    int before = failures;
+    char iio_base[300], stage[310];
+    int fds[2] = {-1, -1};
+    struct cs370_record r;
+    pid_t pid = -1;
+    int rc, got_reading = 0;
+
+    use_run_dir("dht-appears");
+    snprintf(iio_base, sizeof(iio_base), "%s/iio", run_dir);
+    snprintf(stage, sizeof(stage), "%s/iio.stage", run_dir);
+    fds[0] = cs370_listen(hub_sock);
+    CHECK(fds[0] >= 0);
+    if (fds[0] < 0)
+        goto out;
+    setenv("CS370_FAKE_SENSORS", "0", 1);
+    setenv("CS370_DHT_IIO_BASE", iio_base, 1); /* does not exist yet */
+    pid = start_sensord("dht");
+    CHECK(pid > 0);
+    fds[1] = accept_timeout(fds[0], 3000);
+    CHECK(fds[1] >= 0);
+    if (pid <= 0 || fds[1] < 0)
+        goto out;
+
+    rc = recv_timeout(fds[1], &r, 5000);
+    CHECK(rc == 1);
+    if (rc != 1)
+        goto out;
+    CHECK(r.flags & CS370_FLAG_MISSING);
+
+    write_dht_device(stage, "19800\n", "46000\n");
+    CHECK(rename(stage, iio_base) == 0);
+    for (int i = 0; i < 4 && !got_reading; i++) {
+        rc = recv_timeout(fds[1], &r, 5000);
+        if (rc != 1)
+            break;
+        CHECK(cs370_record_valid(&r));
+        if (!(r.flags & CS370_FLAG_MISSING)) {
+            CHECK(r.temp_c == 198 && r.rh == 460);
+            got_reading = 1;
+        }
+    }
+    CHECK(got_reading);
+    CHECK(log_has("sensord dht iio device found"));
+    CHECK(still_running(pid));
+    CHECK(stop_sensord(pid) == 0);
+    pid = -1;
+
+out:
+    if (pid > 0)
+        stop_sensord(pid);
+    unsetenv("CS370_DHT_IIO_BASE");
+    if (fds[1] >= 0)
+        close(fds[1]);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    if (access(iio_base, F_OK) == 0)
+        remove_tree(iio_base);
+    if (access(stage, F_OK) == 0)
+        remove_tree(stage);
     finish_run_dir(before);
 }
 
@@ -939,6 +1114,7 @@ int main(void)
         return 1;
     }
 
+    test_heartbeat_reports_rss();
     test_fake_light_valid_and_consecutive();
     test_fake_dht_valid_and_rate();
     test_hub_absent_then_appears();
@@ -947,6 +1123,7 @@ int main(void)
     test_bad_args();
     test_dht_real_no_device();
     test_light_real_no_device();
+    test_dht_device_appears_later();
     test_dht_real_end_to_end();
     test_dht_suspect_absolute();
     test_dht_suspect_rate_of_change();

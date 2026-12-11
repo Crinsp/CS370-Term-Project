@@ -2,8 +2,8 @@
 # user units already run as the user who owns the --user instance.
 # Deployed by every published release: deploy.sh runs
 # scripts/install-units.sh, which installs each unit carrying the marker
-# line below into ~/.config/systemd/user with @CS370_REPO@ = /srv/cs370
-# and @CS370_VENV@ = the deploy venv, then enables, restarts and
+# line below into ~/.config/systemd/user, with the release directory
+# (/srv/cs370) and the deploy venv filled in, then enables, restarts and
 # health-checks it. Never edit /srv/cs370 or the installed copy.
 # Testing from your own clone on the Pi: stop the deployed unit first
 # (systemctl --user stop cs370-dashboard.service) and run the program by hand; a
@@ -13,9 +13,10 @@
 # Password: CS370_DASHBOARD_PASSWORD (and CS370_DASHBOARD_SECRET, which
 # keeps logins valid across restarts) come from the EnvironmentFile below.
 # deploy.sh generates it once with mode 0600 and never overwrites it; edit
-# it to change the password, then restart this unit. The dashboard refuses
+# it to change the password, then restart this unit, or use the dashboard's
+# Password page (issue #96), which rewrites it. The dashboard refuses
 # to start without a password (dashboard/auth.py). It also needs
-# @CS370_REPO@/build/profilecheck, which the deploy workflow builds.
+# the release's build/profilecheck, which the deploy workflow builds.
 [Unit]
 Description=cs370 dashboard (LAN-only web GUI, dashboard/README.md)
 
@@ -23,12 +24,25 @@ Description=cs370 dashboard (LAN-only web GUI, dashboard/README.md)
 Type=simple
 WorkingDirectory=@CS370_REPO@
 EnvironmentFile=%h/.config/cs370/dashboard.env
+# HTTPS with the self-signed pair deploy.sh makes (issue #96), and the file
+# the dashboard's change-password page rewrites. Set here, not in
+# dashboard.env, because deploy.sh never rewrites an existing dashboard.env.
+Environment=CS370_DASHBOARD_TLS_CERT=%h/.config/cs370/tls/cert.pem
+Environment=CS370_DASHBOARD_TLS_KEY=%h/.config/cs370/tls/key.pem
+Environment=CS370_DASHBOARD_ENV_FILE=%h/.config/cs370/dashboard.env
 ExecStart=@CS370_VENV@/bin/python -m dashboard
 # No KillSignal= needed: systemd's default stop signal is SIGTERM, which
 # dashboard/__main__.py now catches to shut the server down cleanly and
 # exit 0 (CLAUDE.md: supervisable, clean exit codes).
 Restart=on-failure
 RestartSec=2
+# Issue #94: a ceiling on what the network-facing process can take from
+# the C daemons. dashboard/httpd.py already caps it at 16 request threads;
+# these are the backstop (the process uses ~40 MB). Needs the memory and
+# pids controllers delegated to the user manager, which systemd does by
+# default: check with `systemctl --user show cs370-dashboard -p MemoryMax,TasksMax`.
+MemoryMax=256M
+TasksMax=64
 
 [Install]
 WantedBy=default.target

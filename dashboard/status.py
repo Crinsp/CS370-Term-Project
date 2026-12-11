@@ -36,6 +36,7 @@ segments label replayed data.
 import json
 import math
 import os
+import sys
 import time
 
 SOURCES = ("dht", "light")
@@ -84,6 +85,13 @@ def run_dir() -> str | None:
     if xdg:
         return os.path.join(xdg, "cs370")
     return None
+
+
+def _read_failure(e: OSError) -> dict:
+    """Issue #98: the OSError text holds the status.json path; log it, and
+    show only its strerror on the page."""
+    print(f"dashboard: cannot read status.json: {e}", file=sys.stderr, flush=True)
+    return {"ok": False, "reason": f"cannot read status.json: {e.strerror or 'error'}"}
 
 
 def _finite_or_none(x) -> bool:
@@ -176,7 +184,7 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
     except FileNotFoundError:
         return {"ok": False, "reason": "status.json not found (has the hub started?)"}
     except OSError as e:
-        return {"ok": False, "reason": f"cannot read status.json: {e}"}
+        return _read_failure(e)
 
     file_age = now - st.st_mtime
     if file_age > MAX_FILE_AGE_S:
@@ -186,7 +194,7 @@ def read_status(path: str | None = None, now: float | None = None) -> dict:
         with open(path, "rb") as f:
             raw = f.read(STATUS_JSON_MAX_BYTES)
     except OSError as e:
-        return {"ok": False, "reason": f"cannot read status.json: {e}"}
+        return _read_failure(e)
 
     try:
         data = json.loads(raw)

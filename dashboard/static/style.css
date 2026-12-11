@@ -1,5 +1,9 @@
 /* Minimal, dependency-free styling -- no CDN fonts/icons/frameworks: the
    dashboard must render fully with the network cable unplugged. */
+:root {
+  --brand-dark: #1a2b1a;
+  --warn-text: #6b5300;
+}
 body {
   font-family: system-ui, sans-serif;
   margin: 0;
@@ -23,6 +27,46 @@ nav a:hover {
 }
 nav form {
   margin-left: auto;
+}
+nav.tabs {
+  background: #e8e8e8;
+  padding: 0.4rem 1rem;
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.tab-form {
+  margin: 0;
+}
+.tab {
+  display: inline-block;
+  background: #fff;
+  color: #1a1a1a;
+  border: 1px solid #ccc;
+  border-radius: 6px 6px 0 0;
+  padding: 0.3rem 0.8rem;
+  font-weight: 600;
+  font-size: 0.9rem;
+  text-decoration: none;
+  cursor: pointer;
+}
+.tab:hover {
+  background: #f0f0f0;
+}
+.tab-active {
+  background: var(--brand-dark);
+  color: #fff;
+  border-color: var(--brand-dark);
+  cursor: default;
+}
+.tab-new {
+  color: var(--brand-dark);
+  border-style: dashed;
+}
+.tabs-unavailable {
+  color: var(--warn-text);
+  font-size: 0.9rem;
 }
 main {
   max-width: 900px;
@@ -65,6 +109,16 @@ main {
   border-radius: 4px;
   margin-left: 0.4rem;
 }
+.verdict-within_range { color: #146c2e; font-weight: 600; }
+.verdict-too_low, .verdict-too_high { color: #a01c1c; font-weight: 600; }
+.verdict-unknown { color: #666; font-weight: 600; }
+.risk-note {
+  background: #fff3cd;
+  border: 1px solid #e0b000;
+  color: #6b5300;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+}
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #eee; }
 .error { color: #a01c1c; font-weight: 600; }
@@ -81,3 +135,40 @@ button, input[type=submit] {
 button.secondary { background: #777; }
 button.danger { background: #a01c1c; }
 #chart { width: 100%; height: 320px; background: #fff; border-radius: 8px; }
+
+/* Humidity prediction widget and 24-hour charts (dashboard/charts.py). */
+.card-predict { border-left: 6px solid #1a4f8b; }
+.badge-predict {
+  background: #1a4f8b;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  margin-left: 0.4rem;
+}
+.predict-big { display: flex; gap: 2rem; flex-wrap: wrap; margin: 0.5rem 0; }
+.predict-value { font-size: 2.2rem; font-weight: 700; color: #1a4f8b; }
+.predict-label { font-size: 0.85rem; color: #555; }
+.predict-advice { font-weight: 600; }
+.predict-details { color: #333; font-size: 0.9rem; padding-left: 1.2rem; }
+.spark-block { margin-top: 0.75rem; }
+.spark-title { font-size: 0.9rem; font-weight: 600; color: #333; }
+svg.spark { width: 100%; max-width: 480px; height: auto; display: block; }
+.spark-axis { font-size: 9px; fill: #777; }
+.spark-now { font-size: 10px; font-weight: 700; fill: #c2410c; }
+.spark-empty { font-size: 11px; fill: #777; }
+.spark-legend { font-size: 0.8rem; color: #555; display: flex; gap: 0.9rem; flex-wrap: wrap; }
+.spark-legend span::before {
+  content: "";
+  display: inline-block;
+  width: 14px;
+  height: 0;
+  margin-right: 0.3rem;
+  vertical-align: middle;
+}
+.lg-actual::before { border-top: 2px solid #1a4f8b; }
+.lg-rec::before { border-top: 2px dashed #146c2e; }
+.lg-band::before { height: 8px !important; background: #d8efd9; }
+.lg-lamp::before { height: 8px !important; background: #fff2c2; border: 1px solid #e0c060; }
+.lg-now::before { width: 8px !important; height: 8px !important; border-radius: 50%; background: #c2410c; }

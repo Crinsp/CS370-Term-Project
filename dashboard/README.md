@@ -30,6 +30,17 @@ confirmed this reading of CLAUDE.md in review. If the grader or a reviewer
 reads it differently, set `CS370_DASHBOARD_HOST` to the Pi's specific LAN
 IP instead -- that is a config change, not a code change.
 
+### HTTPS and `conn_errors`
+
+With `CS370_DASHBOARD_TLS_CERT`/`_KEY` set, the heartbeat line's
+`conn_errors` counter (`dashboard/httpd.py`) also counts failed TLS
+handshakes -- a dropped connection, a timeout and a rejected handshake are
+not told apart (by design: "count, don't log one by one," so a flood
+can't flood the journal). A `conn_errors` count that keeps climbing can
+mean browsers or clients refusing the self-signed certificate, not just
+network trouble -- worth checking first when debugging a rising count on
+an HTTPS deployment.
+
 ## `GET /api/history` (implemented in `api.py`: `handle_history()`)
 
 Query: `metric` (`rh`|`temp`|`lux`, required), `from`, `to` (unix seconds;

@@ -14,12 +14,16 @@
 #define AC_SET_MIN_X10 100
 #define AC_SET_MAX_X10 350
 #define AC_RANGE_MAX_X10 100
+#define MIST_EVERY_MIN 60 /* src/analysis/analysis.h AN_MIN_INTERVAL */
+#define MIST_EVERY_MAX 1440
+#define MIST_RUN_MAX 3600
 
 enum key {
     K_FORMAT, K_NAME, K_SPECIES, K_LOCATION, K_NOTES,
     K_RH_MIN, K_RH_MAX, K_TEMP_MIN, K_TEMP_MAX,
     K_NIGHT_RH_MIN, K_NIGHT_RH_MAX, K_NIGHT_TEMP_MIN, K_NIGHT_TEMP_MAX,
     K_AC_SET, K_AC_RANGE, K_SUNLIGHT, K_LAMP_ON, K_LAMP_OFF,
+    K_MIST_EVERY, K_MIST_RUN,
     K_COUNT
 };
 
@@ -32,6 +36,7 @@ static const char *const key_names[K_COUNT] = {
     [K_NIGHT_TEMP_MIN] = "night_temp_min", [K_NIGHT_TEMP_MAX] = "night_temp_max",
     [K_AC_SET] = "ac_setpoint_c", [K_AC_RANGE] = "ac_range_c", [K_SUNLIGHT] = "sunlight",
     [K_LAMP_ON] = "lamp_on_hour", [K_LAMP_OFF] = "lamp_off_hour",
+    [K_MIST_EVERY] = "mist_every_min", [K_MIST_RUN] = "mist_run_s",
 };
 
 static const char *const sunlight_names[] = {
@@ -157,6 +162,24 @@ static int parse_hour(const char *s, int *out)
     return 0;
 }
 
+/* "240" -> 240. 1 to 4 digits, no sign, no leading zero, nothing else. */
+static int parse_uint4(const char *s, int *out)
+{
+    int v = 0, digits = 0;
+
+    if (s[0] == '0' && s[1] != '\0')
+        return -1;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        if (++digits > 4)
+            return -1;
+        v = v * 10 + (*s - '0');
+    }
+    if (digits == 0 || *s != '\0')
+        return -1;
+    *out = v;
+    return 0;
+}
+
 static int fmt_x10(char *buf, size_t len, int v)
 {
     return snprintf(buf, len, "%s%d.%d", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10,
@@ -218,6 +241,13 @@ int profile_validate(const struct profile *p, char *err, size_t el)
     if (p->has_lamp && (p->lamp_on_hour > 23 || p->lamp_off_hour > 23 ||
                         p->lamp_on_hour == p->lamp_off_hour)) {
         set_err(err, el, "lamp_on_hour and lamp_off_hour must be different hours 0 to 23");
+        return -1;
+    }
+    if (p->has_mist && (p->mist_every_min < MIST_EVERY_MIN || p->mist_every_min > MIST_EVERY_MAX ||
+                        p->mist_run_s < 1 || p->mist_run_s > MIST_RUN_MAX ||
+                        (int)p->mist_run_s >= (int)p->mist_every_min * 60)) {
+        set_err(err, el, "mist_every_min must be %d to %d and mist_run_s 1 to %d, shorter than "
+                "the interval", MIST_EVERY_MIN, MIST_EVERY_MAX, MIST_RUN_MAX);
         return -1;
     }
     return 0;
@@ -317,6 +347,17 @@ static int apply(struct profile *p, int k, const char *val, int line, char *err,
         else
             p->lamp_off_hour = (uint8_t)h;
         break;
+    case K_MIST_EVERY:
+        if (parse_uint4(val, &h) != 0 || h < MIST_EVERY_MIN || h > MIST_EVERY_MAX)
+            BAD("line %d: mist_every_min must be a whole number %d to %d", line, MIST_EVERY_MIN,
+                MIST_EVERY_MAX);
+        p->mist_every_min = (uint16_t)h;
+        break;
+    case K_MIST_RUN:
+        if (parse_uint4(val, &h) != 0 || h < 1 || h > MIST_RUN_MAX)
+            BAD("line %d: mist_run_s must be a whole number 1 to %d", line, MIST_RUN_MAX);
+        p->mist_run_s = (uint16_t)h;
+        break;
     default:
         break;
     }
@@ -330,6 +371,7 @@ static int apply(struct profile *p, int k, const char *val, int line, char *err,
                BIT(K_NIGHT_TEMP_MAX))
 #define AC (BIT(K_AC_SET) | BIT(K_AC_RANGE))
 #define LAMP (BIT(K_LAMP_ON) | BIT(K_LAMP_OFF))
+#define MIST (BIT(K_MIST_EVERY) | BIT(K_MIST_RUN))
 
 int profile_parse(const char *text, size_t len, struct profile *out, char *err, size_t el)
 {
@@ -393,9 +435,12 @@ int profile_parse(const char *text, size_t len, struct profile *out, char *err, 
         BAD("ac_setpoint_c and ac_range_c must both be given or neither");
     if ((seen & LAMP) != 0 && (seen & LAMP) != LAMP)
         BAD("lamp_on_hour and lamp_off_hour must both be given or neither");
+    if ((seen & MIST) != 0 && (seen & MIST) != MIST)
+        BAD("mist_every_min and mist_run_s must both be given or neither");
     out->has_night = (seen & NIGHT) != 0;
     out->has_ac = (seen & AC) != 0;
     out->has_lamp = (seen & LAMP) != 0;
+    out->has_mist = (seen & MIST) != 0;
     return profile_validate(out, err, el);
 }
 
@@ -445,6 +490,8 @@ int profile_serialize(const struct profile *p, char *buf, size_t len, char *err,
         EMIT("sunlight=%s\n", sunlight_names[p->sunlight]);
     if (p->has_lamp)
         EMIT("lamp_on_hour=%d\nlamp_off_hour=%d\n", p->lamp_on_hour, p->lamp_off_hour);
+    if (p->has_mist)
+        EMIT("mist_every_min=%d\nmist_run_s=%d\n", p->mist_every_min, p->mist_run_s);
     if (p->notes[0])
         EMIT("notes=%s\n", p->notes);
 #undef EMIT

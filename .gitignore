@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 VERSION
+VERSION.failed
 build/
 build-asan/
 .DS_Store

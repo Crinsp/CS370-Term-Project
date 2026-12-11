@@ -1,15 +1,174 @@
 {% extends "base.html" %}
 {% block title %}Status - Koba Cage{% endblock %}
 {% block content %}
+{# One 24-hour chart: measured hourly mean, the recommendation for each hour,
+   and the current live reading (only when the hub says it is live). #}
+{% macro chart_block(metric, label, current, unit) %}
+<div class="spark-block">
+  <div class="spark-title">{{ label }}, last 24 h
+    {% if pred.ok and pred.available and charts.any_fake(pred.hours, metric) %}<span class="badge-fake">FAKE</span>{% endif %}
+  </div>
+  {% if pred.ok and pred.available %}
+    {{ charts.chart(pred.hours, metric, current, unit, pred.lamp_schedule) }}
+    <div class="spark-legend">
+      <span class="lg-actual">measured (hourly mean)</span>
+      {% if metric == "rh" %}<span class="lg-rec">recommended</span>
+      {% elif metric == "temp" %}<span class="lg-band">target band</span>
+      {% else %}{% if pred.lamp_schedule %}<span class="lg-lamp">lamp scheduled on</span>{% endif %}{% endif %}
+      {% if current is not none %}<span class="lg-now">now</span>{% else %}<span class="verdict-unknown">no live reading</span>{% endif %}
+    </div>
+  {% else %}
+    <p class="verdict-unknown">Chart unavailable: {{ pred.reason }}</p>
+  {% endif %}
+</div>
+{% endmacro %}
 <h1>Koba's cage, right now</h1>
 <p>Advisory only: this page never controls anything. Mist and heat decisions are yours.</p>
+
+{# The humidity recommendation (src/analysis/, docs/design/10-analysis.md).
+   A prediction from the last 24 hours, not a measurement: labeled as such. #}
+<div class="card card-predict">
+  <h2>Recommended humidity
+    <span class="badge-predict">PREDICTION</span>
+    {% if pred.ok and pred.available and pred.fake %}<span class="badge-fake">FAKE</span>{% endif %}
+  </h2>
+  {% if not pred.ok %}
+    <p class="verdict-unknown">Unavailable: {{ pred.reason }}</p>
+  {% elif not pred.available %}
+    <p class="verdict-unknown">Unavailable: {{ pred.reason }}</p>
+  {% elif pred.advice == "insufficient_data" %}
+    <p class="verdict-unknown">Not enough history yet to recommend a level. It needs at least one
+      30-minute stretch where humidity falls between mists{% if pred.interval_source == "unknown" %},
+      and a misting schedule (add <code>mist_every_min</code> to the profile){% endif %}.</p>
+  {% else %}
+    <div class="predict-big">
+      <div>
+        <div class="predict-value">{{ "%.0f"|format(pred.recommended_rh_avg) }}%</div>
+        <div class="predict-label">recommended average RH</div>
+      </div>
+      <div>
+        <div class="predict-value">{{ "%.0f"|format(pred.recommended_rh_after_mist) }}%</div>
+        <div class="predict-label">aim for right after each mist</div>
+      </div>
+      {% if pred.predicted_low_rh is not none %}
+      <div>
+        <div class="predict-value {{ 'verdict-too_low' if pred.rh_min_now is not none and pred.predicted_low_rh < pred.rh_min_now else '' }}">
+          {{ "%.0f"|format(pred.predicted_low_rh) }}%</div>
+        <div class="predict-label">predicted low before the next mist</div>
+      </div>
+      {% endif %}
+    </div>
+    <p class="predict-advice">
+    {% if pred.advice == "ok" and pred.median_mist_peak is not none %}
+      Your mists already reach about {{ "%.0f"|format(pred.median_mist_peak) }}%, enough to stay at or above
+      {{ "%.0f"|format(pred.rh_min) }}% until the next one. Keep the current routine.
+    {% elif pred.advice == "raise_peak" and pred.median_mist_peak is not none %}
+      Mists currently peak around {{ "%.0f"|format(pred.median_mist_peak) }}%. A longer mist that reaches about
+      {{ "%.0f"|format(pred.recommended_rh_after_mist) }}% would keep humidity at or above
+      {{ "%.0f"|format(pred.rh_min) }}% until the next one.
+    {% elif pred.advice == "mist_more_often" %}
+      Humidity falls too fast for one mist to last {{ "%.0f"|format(pred.interval_min) }} minutes inside
+      {{ "%.0f"|format(pred.rh_min) }}-{{ "%.0f"|format(pred.rh_max) }}%. Misting about every
+      {{ "%.0f"|format(pred.suggested_interval_min) }} minutes would.
+    {% elif pred.advice in ("aim", "ok", "raise_peak") %}
+      Aim for about {{ "%.0f"|format(pred.recommended_rh_after_mist) }}% right after each mist to stay at or above
+      {{ "%.0f"|format(pred.rh_min) }}% until the next one. No mists were detected in the last 24 hours to
+      compare that with.
+    {% elif pred.advice == "not_drying" %}
+      Humidity is not falling between mists, so anything at or above
+      {{ "%.0f"|format(pred.recommended_rh_after_mist) }}% is fine.
+    {% endif %}
+    </p>
+    <ul class="predict-details">
+      {% if pred.predicted_low_rh is not none %}
+      <li>Now {{ "%.1f"|format(pred.rh_now) }}%.
+        {% if pred.next_mist_known %}Next mist expected around {{ (now + pred.horizon_min * 60)|clock }}
+        ({{ pred.horizon_min }} min).{% else %}No mist seen yet, so this assumes a full
+        {{ "%.0f"|format(pred.interval_min) }}-minute interval.{% endif %}
+        {% set floor = pred.rh_min_now if pred.rh_min_now is not none else pred.rh_min %}
+        {% if pred.minutes_to_below_min == 0 %}<span class="verdict-too_low">Already below {{ "%.0f"|format(floor) }}%.</span>
+        {% elif pred.minutes_to_below_min > 0 and pred.minutes_to_below_min < pred.horizon_min %}
+        <span class="verdict-too_low">Expected to drop below {{ "%.0f"|format(floor) }}% in about
+          {{ pred.minutes_to_below_min }} min.</span>{% endif %}</li>
+      {% else %}
+      <li>No current humidity reading, so no prediction for the next few hours.</li>
+      {% endif %}
+      {% if pred.threshold_trigger_every_min is not none %}
+      <li>If the humidifier instead ran whenever RH drops below {{ "%.0f"|format(pred.rh_min) }}%, it would
+        run about every {{ "%.1f"|format(pred.threshold_trigger_every_min / 60) }} h.</li>
+      {% endif %}
+      <li>Based on {{ pred.mists_detected }} mist{{ "" if pred.mists_detected == 1 else "s" }} and
+        {{ pred.dry_downs_day + pred.dry_downs_night }} dry-down{{ "" if pred.dry_downs_day + pred.dry_downs_night == 1 else "s" }}
+        in the last 24 h. Drying rate
+        {% if pred.drying_rate_day_per_h is not none %}lamp on {{ "%.1f"|format(-pred.drying_rate_day_per_h) }}%/h{% endif %}
+        {% if pred.drying_rate_night_per_h is not none %}{% if pred.drying_rate_day_per_h is not none %}, {% endif %}lamp off {{ "%.1f"|format(-pred.drying_rate_night_per_h) }}%/h{% endif %}.
+        Schedule from {{ "the profile" if pred.interval_source == "profile" else "the detected mists" }}.</li>
+    </ul>
+  {% endif %}
+</div>
 
 {% if not status.ok %}
 <div class="banner-unavailable">
   <strong>Live status unavailable.</strong> {{ status.reason }}
   <br><a href="{{ url_for('history_page') }}">History</a> still reflects what has actually been recorded.
 </div>
+<div class="card">
+  <h2>Last 24 hours</h2>
+  {{ chart_block("rh", "Humidity", none, "%") }}
+  {{ chart_block("temp", "Temperature", none, "°C") }}
+  {{ chart_block("lux", "Light", none, " lx") }}
+</div>
 {% else %}
+  <div class="card">
+    <h2>Recommendation</h2>
+    {% if not advice.available %}
+      <p>{{ advice.reason }}</p>
+    {% else %}
+      {# rh_value and temp_value are None for the same reason -- both come
+         from the same DHT reading (dashboard/advisory.py's dht_trustworthy)
+         -- so one shared explanation covers both lines, rather than the
+         temperature line saying only "unknown" with no reason. #}
+      {% set dht_reason = none %}
+      {% if advice.dht_state == "dead" %}
+        {% set dht_reason = "the sensor has not reported in too long to trust." %}
+      {% elif advice.dht_state == "stale" %}
+        {% set dht_reason = "the last sample is too old to trust." %}
+      {% elif advice.dht_suspect %}
+        {% set dht_reason = "the latest value failed a plausibility check." %}
+      {% endif %}
+      <p>
+        Humidity target:
+        {{ "%.1f-%.1f"|format(advice.target_rh[0], advice.target_rh[1]) if advice.target_rh else "not set" }}%
+        &nbsp; current:
+        {% if advice.rh_value is not none %}
+          {{ "%.1f"|format(advice.rh_value) }}%
+          <span class="verdict-{{ advice.rh_verdict }}">{{ advice.rh_verdict|replace("_", " ") }}</span>
+          {% if advice.rh_fake %}<span class="badge-fake">FAKE</span>{% endif %}
+        {% else %}
+          <span class="verdict-unknown">unknown</span>{% if dht_reason %} -- {{ dht_reason }}{% endif %}
+        {% endif %}
+      </p>
+      <p>
+        Temperature target:
+        {{ "%.1f-%.1f"|format(advice.target_temp[0], advice.target_temp[1]) if advice.target_temp else "not set" }} &deg;C
+        &nbsp; current:
+        {% if advice.temp_value is not none %}
+          {{ "%.1f"|format(advice.temp_value) }} &deg;C
+          <span class="verdict-{{ advice.temp_verdict }}">{{ advice.temp_verdict|replace("_", " ") }}</span>
+          {% if advice.temp_fake %}<span class="badge-fake">FAKE</span>{% endif %}
+        {% else %}
+          <span class="verdict-unknown">unknown</span>{% if dht_reason %} -- {{ dht_reason }}{% endif %}
+        {% endif %}
+      </p>
+      {% if advice.risk_note %}
+        <p class="risk-note">
+          {{ advice.risk_note }}
+          {% if advice.light_fake %}<span class="badge-fake">FAKE</span>{% endif %}
+        </p>
+      {% endif %}
+    {% endif %}
+  </div>
+
   {% for src, label in [("dht", "Temperature / humidity"), ("light", "Light")] %}
   {% set s = status.sources[src] %}
   <div class="card">
@@ -34,6 +193,13 @@
       <p>Lux: {{ "%.1f"|format(s.value.lux) if s.value.lux is not none else "--" }}</p>
     {% endif %}
     {% if s.age_s is not none %}<p>Last sample {{ "%.0f"|format(s.age_s) }}s ago.</p>{% endif %}
+    {% set live = s.state == "live" and not s.suspect %}
+    {% if src == "dht" %}
+      {{ chart_block("rh", "Humidity", s.value.rh if live else none, "%") }}
+      {{ chart_block("temp", "Temperature", s.value.temp_c if live else none, "°C") }}
+    {% else %}
+      {{ chart_block("lux", "Light", s.value.lux if live else none, " lx") }}
+    {% endif %}
   </div>
   {% endfor %}
 {% endif %}

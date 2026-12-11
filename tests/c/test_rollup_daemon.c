@@ -425,6 +425,7 @@ static void case_start_stop(void)
         sleep_ms(10);
     CHECK(log_has("rollup start data="));
     CHECK(log_has("rollup alive ")); /* a heartbeat at start, well inside CLAUDE.md's 60 s */
+    CHECK(log_has(" rss_kb=")); /* 48h soak: memory in every heartbeat, not just counts */
     CHECK(get_status(pid, &s) == 0 && s.records == 0 && s.rows == 0 && strcmp(s.state, "ok") == 0);
     CHECK(exists_in(data_dir, "rollup"));
 
